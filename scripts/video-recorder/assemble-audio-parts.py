@@ -20,7 +20,7 @@ def get_audio_duration_ms(ffmpeg_exe: str, audio_path: Path) -> int:
     )
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)", proc.stderr)
     if not m:
-        return 4000
+        raise RuntimeError(f"ไม่สามารถอ่านความยาวไฟล์เสียงได้: {audio_path}")
     h, mn, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
     frac_ms = int(round(float(f"0.{m.group(4)}") * 1000))
     return ((h * 3600) + (mn * 60) + s) * 1000 + frac_ms
@@ -28,14 +28,16 @@ def get_audio_duration_ms(ffmpeg_exe: str, audio_path: Path) -> int:
 
 def main():
     if len(sys.argv) < 4:
-        print("Usage: python assemble-audio-parts.py <scenes.json> <parts-dir> <output-prefix>")
+        print("Usage: python assemble-audio-parts.py <scenes.json> <parts-dir> <output-prefix> [voice-tag]")
         sys.exit(1)
 
     scenes_path = Path(sys.argv[1]).resolve()
     parts_root = Path(sys.argv[2]).resolve()
     out_prefix = sys.argv[3]
+    voice_tag = sys.argv[4] if len(sys.argv) >= 5 else "bella"
 
     out_dir = Path("video-recordings").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
     scenes = json.loads(scenes_path.read_text(encoding="utf-8"))
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -90,7 +92,7 @@ def main():
     concat_list = parts_root / "concat.txt"
     concat_list.write_text("\n".join(concat_entries), encoding="utf-8")
 
-    final_mp3 = out_dir / f"{out_prefix}-bella-voiceover.mp3"
+    final_mp3 = out_dir / f"{out_prefix}-{voice_tag}-voiceover.mp3"
     subprocess.run(
         [
             ffmpeg_exe,
@@ -119,7 +121,7 @@ def main():
         json.dumps(
             {
                 "provider": "elevenlabs-mcp",
-                "voice": "Bella - Professional, Bright, Warm (hpp4J3VqNfWAUOO0d1Us)",
+                "voice": voice_tag,
                 "totalDurationMs": current_start_ms,
                 "scenes": timings,
             },

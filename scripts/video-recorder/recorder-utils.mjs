@@ -54,6 +54,7 @@ export async function startDesktopRecorder(episodeName) {
   });
 
   const page = await context.newPage();
+  const videoStartMs = Date.now(); // Playwright starts video capture when newPage() is created
 
   await page.addInitScript(() => {
     const STYLE_ID = "__motion_fx_styles";
@@ -123,6 +124,14 @@ export async function startDesktopRecorder(episodeName) {
       startHeartbeat();
     });
 
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
     // Full-screen animated Title / Outro Card
     window.__showFullCard = ({ badge, title, subtitle, mode = "intro" }) => {
       const root = ensureRoot();
@@ -156,17 +165,17 @@ export async function startDesktopRecorder(episodeName) {
           margin-bottom:26px; animation:__fxFadeSlideUp 0.55s ease-out;
         ">
           <span>${isOutro ? "✨" : "🏛️"}</span>
-          <span>${badge || ""}</span>
+          <span>${escapeHtml(badge)}</span>
         </div>
         <div style="
           font-size:48px; font-weight:900; line-height:1.28; max-width:980px;
           text-shadow: 0 8px 30px rgba(0,0,0,0.45);
           margin-bottom:20px; animation:__fxFadeSlideUp 0.7s ease-out;
-        ">${title || ""}</div>
+        ">${escapeHtml(title)}</div>
         <div style="
           font-size:24px; font-weight:500; color:#cbd5e1; max-width:820px; line-height:1.5;
           animation:__fxFadeSlideUp 0.85s ease-out;
-        ">${subtitle || ""}</div>
+        ">${escapeHtml(subtitle)}</div>
         <div style="
           margin-top:34px; width:140px; height:5px; border-radius:999px;
           background:linear-gradient(90deg, #14b8a6, #38bdf8, #818cf8);
@@ -207,13 +216,13 @@ export async function startDesktopRecorder(episodeName) {
       `;
       box.innerHTML = `
         <div style="font-size:13px; font-weight:800; color:#5eead4; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:4px;">
-          ${badge || ""}
+          ${escapeHtml(badge)}
         </div>
         <div style="font-size:19px; font-weight:800; line-height:1.3; color:#ffffff; margin-bottom:3px;">
-          ${title || ""}
+          ${escapeHtml(title)}
         </div>
         <div style="font-size:13.5px; color:#cbd5e1; line-height:1.35;">
-          ${subtitle || ""}
+          ${escapeHtml(subtitle)}
         </div>
       `;
       root.appendChild(box);
@@ -330,6 +339,15 @@ export async function startDesktopRecorder(episodeName) {
     browser,
     context,
     page,
+    videoStartMs,
+    markSceneStart() {
+      const now = Date.now();
+      const offsetSec = Math.max(0, (now - videoStartMs) / 1000);
+      const offsetPath = path.join(OUTPUT_DIR, `${episodeName}-offset.txt`);
+      fs.writeFileSync(offsetPath, offsetSec.toFixed(3), "utf-8");
+      page.__timelineStartMs = now;
+      return offsetSec;
+    },
     async finish() {
       const video = page.video();
       await context.close();
@@ -354,18 +372,42 @@ export async function pause(ms) {
 }
 
 /**
- * รันฉากพร้อมจับเวลาให้ตรงกับเสียงบรรยายเป๊ะ (มิลลิวินาทีต่อมิลลิวินาที)
+ * ตรวจสอบว่า Session ยังใช้งานได้ (เข้าสู่ Dashboard แล้ว ไม่ถูกดีดกลับหน้า Login)
+ */
+export async function ensureAuthenticatedDashboard(page) {
+  const sidebar = page.locator("aside:visible").first();
+  const visible = await sidebar.isVisible().catch(() => false);
+  if (!visible) {
+    try {
+      await sidebar.waitFor({ state: "visible", timeout: 6000 });
+    } catch {
+      throw new Error(
+        "Session การล็อกอินหมดอายุหรือไม่พบหน้า Dashboard — กรุณารัน `node scripts/video-recorder/login.mjs` ใหม่ก่อนอัดวิดีโอ"
+      );
+    }
+  }
+}
+
+/**
+ * รันฉากพร้อมจับเวลาอ้างอิงจาก Timeline กลาง (ป้องกันเวลาคลาดเคลื่อนสะสมเมื่อฉากก่อนหน้าโหลดช้า)
  */
 export async function runTimedScene(page, scene, actionFn) {
-  const start = Date.now();
+  if (!page.__timelineStartMs) {
+    page.__timelineStartMs = Date.now();
+  }
   await page.evaluate((cap) => window.__showCaption?.(cap), scene.caption || "");
   if (actionFn) {
     await actionFn();
   }
-  const elapsed = Date.now() - start;
-  const remaining = scene.totalDurationMs - elapsed;
+  const targetEndMs =
+    typeof scene.startMs === "number"
+      ? page.__timelineStartMs + scene.startMs + scene.totalDurationMs
+      : Date.now();
+  const remaining = targetEndMs - Date.now();
   if (remaining > 0) {
     await pause(remaining);
+  } else if (remaining < -250) {
+    console.warn(`⚠️ ฉาก "${scene.id}" ใช้เวลาเกินกำหนด ${Math.abs(remaining)}ms`);
   }
 }
 

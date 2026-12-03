@@ -2,6 +2,7 @@ import {
   BASE_URL,
   loadTimings,
   startDesktopRecorder,
+  ensureAuthenticatedDashboard,
   runTimedScene,
   showFullCard,
   hideFullCard,
@@ -24,16 +25,14 @@ async function main() {
   const byId = Object.fromEntries(timingData.scenes.map((s) => [s.id, s]));
 
   console.log(`🎬 เริ่มอัดวิดีโอ 16:9 HD พร้อม Motion Effects (${(timingData.totalDurationMs / 1000).toFixed(1)} วินาที)`);
-  const recorderStartMs = Date.now();
   const recorder = await startDesktopRecorder("ep01-qrcode");
   const { page } = recorder;
 
   try {
-    // เตรียมโหลดหน้าแรก Dashboard รอไว้เบื้องหลัง Intro Card
+    // เตรียมโหลดหน้าแรก Dashboard รอไว้เบื้องหลัง Intro Card และเช็กสิทธิ์ Session
     await page.goto(`${BASE_URL}/dashboard`, { waitUntil: "networkidle" });
-    const startOffsetSec = Math.max(0, (Date.now() - recorderStartMs) / 1000);
-    const fs = await import("node:fs");
-    fs.writeFileSync("video-recordings/ep01-qrcode-offset.txt", startOffsetSec.toFixed(3), "utf-8");
+    await ensureAuthenticatedDashboard(page);
+    recorder.markSceneStart();
 
     // ─── SCENE 1: INTRO CARD (Motion Title) ───
     await runTimedScene(page, byId.intro, async () => {
@@ -128,6 +127,7 @@ async function main() {
     await pause(600);
   } catch (err) {
     console.error("⚠️ เกิดข้อผิดพลาดระหว่างอัดหน้าจอ:", err);
+    process.exitCode = 1;
   } finally {
     await recorder.finish();
   }

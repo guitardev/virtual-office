@@ -56,3 +56,7 @@ scratch/
 # Video recording session & output files
 scripts/video-recorder/.auth/
 video-recordings/
+
+# Python bytecode cache
+__pycache__/
+*.py[cod]

@@ -8,7 +8,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import edge_tts
 import imageio_ffmpeg
 
 PROVIDER = os.environ.get("TTS_PROVIDER", "edge").lower()  # "edge" หรือ "elevenlabs"
@@ -17,7 +16,7 @@ RATE = os.environ.get("TTS_RATE", "+8%")
 
 # ElevenLabs settings (ใช้เมื่อ TTS_PROVIDER=elevenlabs)
 ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY", "").strip()
-ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "jNjhWOtLgYlDCQIoHofn").strip()
+ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "hpp4J3VqNfWAUOO0d1Us").strip()  # Bella (Premade)
 ELEVENLABS_MODEL_ID = os.environ.get("ELEVENLABS_MODEL_ID", "eleven_v3").strip()
 
 GAP_MS = 350
@@ -34,13 +33,14 @@ def get_audio_duration_ms(ffmpeg_exe: str, audio_path: Path) -> int:
     )
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)", proc.stderr)
     if not m:
-        return 4000
+        raise RuntimeError(f"ไม่สามารถอ่านความยาวไฟล์เสียงได้: {audio_path}")
     h, mn, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
     frac_ms = int(round(float(f"0.{m.group(4)}") * 1000))
     return ((h * 3600) + (mn * 60) + s) * 1000 + frac_ms
 
 
 async def synth_edge(text: str, out_mp3: Path):
+    import edge_tts
     communicate = edge_tts.Communicate(text=text, voice=VOICE, rate=RATE)
     await communicate.save(str(out_mp3))
 
@@ -58,6 +58,7 @@ def synth_elevenlabs(text: str, out_mp3: Path):
         {
             "text": text,
             "model_id": ELEVENLABS_MODEL_ID,
+            "language_code": "th",
             "voice_settings": {
                 "stability": 0.50,
                 "similarity_boost": 0.75,
