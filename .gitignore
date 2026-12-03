@@ -52,3 +52,7 @@ nul
 # Local runtime data & cache stores (Sensitive credentials & staff attendance logs)
 /data/
 scratch/
+
+# Video recording session & output files
+scripts/video-recorder/.auth/
+video-recordings/
