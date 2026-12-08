@@ -106,7 +106,11 @@ export interface LeaveBalanceItem {
   userId: string;
   fiscalYear: number;
   sickDaysCarried: number;
+  sickDaysCarriedH1?: number;
+  sickDaysCarriedH2?: number;
   personalDaysCarried: number;
+  personalDaysCarriedH1?: number;
+  personalDaysCarriedH2?: number;
   maternityDaysCarried: number;
   vacationAccumulatedDays: number;
   vacationAnnualDays: number;
@@ -114,6 +118,9 @@ export interface LeaveBalanceItem {
   updatedBy?: string | null;
   updatedAt?: string;
 }
+
+export const HALF_YEAR_LEAVE_LIMIT_DAYS = 23;
+export const HALF_YEAR_LEAVE_WARN_DAYS = 18;
 
 export const SOLE_LEAVE_APPROVER = {
   userId: "syno_มะลิวัน",
@@ -288,34 +295,54 @@ export function getFiscalYear(dateStr?: string): number {
   return month >= 9 ? base.getFullYear() + 544 : base.getFullYear() + 543;
 }
 
-/** รอบ 6 เดือนสำหรับประเมินเลื่อนขั้นเงินเดือน: รอบ 1 (1 ต.ค.–31 มี.ค.), รอบ 2 (1 เม.ย.–30 ก.ย.) */
-export function getHalfYearRange(dateStr?: string): {
+export interface HalfYearPeriodInfo {
+  round: 1 | 2;
+  fiscalYear: number;
   label: string;
+  shortLabel: string;
   startDate: string;
   endDate: string;
+}
+
+/** คืนช่วงประเมิน 6 เดือนทั้ง 2 รอบของปีงบประมาณไทย (พ.ศ.) */
+export function getFiscalYearHalfYearRanges(fiscalYear: number): {
+  h1: HalfYearPeriodInfo;
+  h2: HalfYearPeriodInfo;
 } {
-  const base = dateStr ? new Date(`${dateStr.slice(0, 10)}T00:00:00`) : new Date();
+  const startCE = fiscalYear - 544;
+  const endCE = fiscalYear - 543;
+  const shortBePrev = String(fiscalYear - 1).slice(-2);
+  const shortBeCurr = String(fiscalYear).slice(-2);
+
+  return {
+    h1: {
+      round: 1,
+      fiscalYear,
+      label: `รอบที่ 1 (1 ต.ค. ${shortBePrev} – 31 มี.ค. ${shortBeCurr})`,
+      shortLabel: "รอบ 1 (ต.ค.–มี.ค.)",
+      startDate: `${startCE}-10-01`,
+      endDate: `${endCE}-03-31`,
+    },
+    h2: {
+      round: 2,
+      fiscalYear,
+      label: `รอบที่ 2 (1 เม.ย. ${shortBeCurr} – 30 ก.ย. ${shortBeCurr})`,
+      shortLabel: "รอบ 2 (เม.ย.–ก.ย.)",
+      startDate: `${endCE}-04-01`,
+      endDate: `${endCE}-09-30`,
+    },
+  };
+}
+
+/** รอบ 6 เดือนสำหรับประเมินเลื่อนขั้นเงินเดือน: รอบ 1 (1 ต.ค.–31 มี.ค.), รอบ 2 (1 เม.ย.–30 ก.ย.) */
+export function getHalfYearRange(dateStr?: string): HalfYearPeriodInfo {
+  const parsed = dateStr ? new Date(`${dateStr.slice(0, 10)}T00:00:00`) : new Date();
+  const base = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
   const year = base.getFullYear();
   const month = base.getMonth(); // 0..11
-  if (month >= 9) {
-    return {
-      label: `รอบที่ 1 (1 ต.ค. ${year + 543 - 2500} – 31 มี.ค. ${year + 544 - 2500})`,
-      startDate: `${year}-10-01`,
-      endDate: `${year + 1}-03-31`,
-    };
-  }
-  if (month <= 2) {
-    return {
-      label: `รอบที่ 1 (1 ต.ค. ${year + 542 - 2500} – 31 มี.ค. ${year + 543 - 2500})`,
-      startDate: `${year - 1}-10-01`,
-      endDate: `${year}-03-31`,
-    };
-  }
-  return {
-    label: `รอบที่ 2 (1 เม.ย. ${year + 543 - 2500} – 30 ก.ย. ${year + 543 - 2500})`,
-    startDate: `${year}-04-01`,
-    endDate: `${year}-09-30`,
-  };
+  const fy = month >= 9 ? year + 544 : year + 543;
+  const { h1, h2 } = getFiscalYearHalfYearRanges(fy);
+  return month >= 9 || month <= 2 ? h1 : h2;
 }
 
 /** จำนวนวันลาสุทธิหลังหักวันที่ขอยกเลิกวันลาแล้ว */
@@ -539,14 +566,57 @@ export function detectLeaveOverlap({
   };
 }
 
+function roundLeaveDays(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+/**
+ * แปลงยอดยกมาของลาป่วย/ลากิจให้เป็นรายรอบ 6 เดือน (รอบ 1 และ รอบ 2)
+ * กรณีฐานข้อมูลเดิมมีเฉพาะยอดรวมปีงบฯ (sickDaysCarried / personalDaysCarried) และยังไม่ได้แยกรอบ
+ * ระบบจะถือเป็นยอดยกมารอบที่ 1 (ต.ค.–มี.ค.) โดยอัตโนมัติ
+ */
+export function resolveHalfYearCarriedDays(balance?: LeaveBalanceItem | null): {
+  sickH1: number;
+  sickH2: number;
+  personalH1: number;
+  personalH2: number;
+} {
+  if (!balance) {
+    return { sickH1: 0, sickH2: 0, personalH1: 0, personalH2: 0 };
+  }
+  const rawSickTotal = roundLeaveDays(Number(balance.sickDaysCarried || 0));
+  const rawSickH1 = roundLeaveDays(Number(balance.sickDaysCarriedH1 || 0));
+  const rawSickH2 = roundLeaveDays(Number(balance.sickDaysCarriedH2 || 0));
+  const useLegacySickAsH1 =
+    (balance.sickDaysCarriedH1 === undefined && balance.sickDaysCarriedH2 === undefined) ||
+    (rawSickH1 === 0 && rawSickH2 === 0 && rawSickTotal > 0);
+
+  const rawPerTotal = roundLeaveDays(Number(balance.personalDaysCarried || 0));
+  const rawPerH1 = roundLeaveDays(Number(balance.personalDaysCarriedH1 || 0));
+  const rawPerH2 = roundLeaveDays(Number(balance.personalDaysCarriedH2 || 0));
+  const useLegacyPerAsH1 =
+    (balance.personalDaysCarriedH1 === undefined &&
+      balance.personalDaysCarriedH2 === undefined) ||
+    (rawPerH1 === 0 && rawPerH2 === 0 && rawPerTotal > 0);
+
+  return {
+    sickH1: useLegacySickAsH1 ? rawSickTotal : rawSickH1,
+    sickH2: useLegacySickAsH1 ? 0 : rawSickH2,
+    personalH1: useLegacyPerAsH1 ? rawPerTotal : rawPerH1,
+    personalH2: useLegacyPerAsH1 ? 0 : rawPerH2,
+  };
+}
+
 /**
  * นับวันลาเฉพาะส่วนที่ตกอยู่ในช่วงรอบประเมิน 6 เดือน (แก้ปัญหาใบลาคร่อมรอบ 31 มี.ค. / 30 ก.ย.)
+ * หากมีรายการขอยกเลิกวันลาที่อนุมัติแล้ว (cancel_leave) ที่อ้างอิงใบลานี้ จะหักวันที่ยกเลิกออกจากรอบที่ตรงกันจริง
  */
 export function countWorkingDaysInRange(
   leave: LeaveRequestItem,
   rangeStart: string,
   rangeEnd: string,
-  holidayMap: Record<string, string> = DEFAULT_THAI_HOLIDAYS
+  holidayMap: Record<string, string> = DEFAULT_THAI_HOLIDAYS,
+  approvedCancelRequests?: LeaveRequestItem[]
 ): number {
   const effective = getEffectiveLeaveDays(leave);
   if (effective <= 0) return 0;
@@ -563,7 +633,273 @@ export function countWorkingDaysInRange(
   const overlapStart = ls > rangeStart ? ls : rangeStart;
   const overlapEnd = le < rangeEnd ? le : rangeEnd;
   const totalInRange = getWorkingDatesBetween(overlapStart, overlapEnd, holidayMap).length;
+
+  if (leave.cancelledDays > 0 && Array.isArray(approvedCancelRequests)) {
+    const matchingCancels = approvedCancelRequests.filter(
+      (c) =>
+        c.leaveType === "cancel_leave" &&
+        c.status === "approved" &&
+        c.cancelTargetLeaveId === leave.id
+    );
+    const totalMatchedCancelDays = roundLeaveDays(
+      matchingCancels.reduce((sum, c) => sum + Number(c.totalWorkingDays || 0), 0)
+    );
+    if (
+      matchingCancels.length > 0 &&
+      Math.abs(totalMatchedCancelDays - Number(leave.cancelledDays || 0)) < 0.05
+    ) {
+      let cancelledInRange = 0;
+      for (const c of matchingCancels) {
+        const cs = String(c.startDate || "").slice(0, 10);
+        const ce = String(c.endDate || "").slice(0, 10);
+        if (!cs || !ce || ce < rangeStart || cs > rangeEnd) continue;
+        const cStart = cs > rangeStart ? cs : rangeStart;
+        const cEnd = ce < rangeEnd ? ce : rangeEnd;
+        const cPeriod: LeaveDayPeriod =
+          cStart === cEnd && cs === ce ? c.leaveDayPeriod || "full" : "full";
+        cancelledInRange += calculateLeavePeriodDetails({
+          startDate: cStart,
+          endDate: cEnd,
+          leaveType: leave.leaveType,
+          leaveDayPeriod: cPeriod,
+          holidayMap,
+        }).totalWorkingDays;
+      }
+      return Math.min(effective, Math.max(0, roundLeaveDays(totalInRange - cancelledInRange)));
+    }
+  }
+
   return Math.min(effective, totalInRange);
+}
+
+/** คำนวณวันทำการของใบลาที่กำลังกรอกเฉพาะส่วนที่ตกอยู่ในช่วง [rangeStart, rangeEnd] */
+export function countCandidateWorkingDaysInRange({
+  startDate,
+  endDate,
+  leaveType,
+  leaveDayPeriod = "full",
+  rangeStart,
+  rangeEnd,
+  holidayMap = DEFAULT_THAI_HOLIDAYS,
+}: {
+  startDate: string;
+  endDate: string;
+  leaveType: LeaveType;
+  leaveDayPeriod?: LeaveDayPeriod;
+  rangeStart: string;
+  rangeEnd: string;
+  holidayMap?: Record<string, string>;
+}): number {
+  if (leaveType !== "sick_leave" && leaveType !== "personal_leave") return 0;
+  const s = String(startDate || "").slice(0, 10);
+  const e = String(endDate || "").slice(0, 10);
+  if (!s || !e || e < s || e < rangeStart || s > rangeEnd) return 0;
+  const overlapStart = s > rangeStart ? s : rangeStart;
+  const overlapEnd = e < rangeEnd ? e : rangeEnd;
+  const period: LeaveDayPeriod =
+    overlapStart === overlapEnd && s === e ? leaveDayPeriod : "full";
+  return calculateLeavePeriodDetails({
+    startDate: overlapStart,
+    endDate: overlapEnd,
+    leaveType,
+    leaveDayPeriod: period,
+    holidayMap,
+  }).totalWorkingDays;
+}
+
+export interface HalfYearRoundStats extends HalfYearPeriodInfo {
+  carriedSick: number;
+  carriedPersonal: number;
+  approvedSick: number;
+  approvedPersonal: number;
+  pendingSick: number;
+  pendingPersonal: number;
+  approvedTotal: number;
+  pendingTotal: number;
+  withPendingTotal: number;
+  remainingBeforeExceed: number;
+  isOverLimit: boolean;
+  isNearLimit: boolean;
+}
+
+export interface FiscalHalfYearStatsResult {
+  fiscalYear: number;
+  h1: HalfYearRoundStats;
+  h2: HalfYearRoundStats;
+}
+
+const PENDING_HALF_YEAR_STATUSES = new Set<LeaveStatus>([
+  "pending_verifier",
+  "pending_supervisor",
+  "pending_approver",
+  "returned",
+]);
+
+/**
+ * คำนวณสถิติ "ลากิจ + ลาป่วย" ตามเกณฑ์ 23 วันทำการ แยกรอบ 1 (1 ต.ค.–31 มี.ค.) และรอบ 2 (1 เม.ย.–30 ก.ย.)
+ * - รวมยอดยกมารายรอบจาก leave_balances
+ * - รองรับใบลาคร่อมรอบ 31 มี.ค./1 เม.ย. และคร่อมปีงบประมาณ 30 ก.ย./1 ต.ค.
+ * - แยกยอดที่อนุมัติแล้ว กับยอดที่อยู่ระหว่างรอพิจารณา (pending/returned)
+ */
+export function calculateHalfYearSickPersonalStats({
+  userId,
+  fiscalYear,
+  requests,
+  balance,
+  holidayMap = DEFAULT_THAI_HOLIDAYS,
+  excludeLeaveId,
+}: {
+  userId: string;
+  fiscalYear: number;
+  requests: LeaveRequestItem[];
+  balance?: LeaveBalanceItem | null;
+  holidayMap?: Record<string, string>;
+  excludeLeaveId?: string;
+}): FiscalHalfYearStatsResult {
+  const { h1, h2 } = getFiscalYearHalfYearRanges(fiscalYear);
+  const carried = resolveHalfYearCarriedDays(balance);
+
+  // Deduplicate requests by id in case caller merges fiscalYear + boundary requests
+  const uniqueById = new Map<string, LeaveRequestItem>();
+  for (const r of requests) {
+    if (!r || r.applicantUserId !== userId) continue;
+    uniqueById.set(r.id, r);
+  }
+  const userRequests = Array.from(uniqueById.values());
+  const approvedCancels = userRequests.filter(
+    (r) => r.leaveType === "cancel_leave" && r.status === "approved"
+  );
+
+  const buildRound = (
+    period: HalfYearPeriodInfo,
+    carriedSick: number,
+    carriedPersonal: number
+  ): HalfYearRoundStats => {
+    let approvedSick = 0;
+    let approvedPersonal = 0;
+    let pendingSick = 0;
+    let pendingPersonal = 0;
+
+    for (const r of userRequests) {
+      if (excludeLeaveId && r.id === excludeLeaveId) continue;
+      if (r.leaveType !== "sick_leave" && r.leaveType !== "personal_leave") continue;
+
+      if (r.status === "approved") {
+        const d = countWorkingDaysInRange(
+          r,
+          period.startDate,
+          period.endDate,
+          holidayMap,
+          approvedCancels
+        );
+        if (r.leaveType === "sick_leave") approvedSick += d;
+        else approvedPersonal += d;
+      } else if (PENDING_HALF_YEAR_STATUSES.has(r.status)) {
+        const d = countWorkingDaysInRange(
+          r,
+          period.startDate,
+          period.endDate,
+          holidayMap
+        );
+        if (r.leaveType === "sick_leave") pendingSick += d;
+        else pendingPersonal += d;
+      }
+    }
+
+    const rCarriedSick = roundLeaveDays(carriedSick);
+    const rCarriedPersonal = roundLeaveDays(carriedPersonal);
+    const rApprovedSick = roundLeaveDays(approvedSick);
+    const rApprovedPersonal = roundLeaveDays(approvedPersonal);
+    const rPendingSick = roundLeaveDays(pendingSick);
+    const rPendingPersonal = roundLeaveDays(pendingPersonal);
+
+    const approvedTotal = roundLeaveDays(
+      rCarriedSick + rCarriedPersonal + rApprovedSick + rApprovedPersonal
+    );
+    const pendingTotal = roundLeaveDays(rPendingSick + rPendingPersonal);
+    const withPendingTotal = roundLeaveDays(approvedTotal + pendingTotal);
+
+    return {
+      ...period,
+      carriedSick: rCarriedSick,
+      carriedPersonal: rCarriedPersonal,
+      approvedSick: rApprovedSick,
+      approvedPersonal: rApprovedPersonal,
+      pendingSick: rPendingSick,
+      pendingPersonal: rPendingPersonal,
+      approvedTotal,
+      pendingTotal,
+      withPendingTotal,
+      remainingBeforeExceed: Math.max(
+        0,
+        roundLeaveDays(HALF_YEAR_LEAVE_LIMIT_DAYS - approvedTotal)
+      ),
+      isOverLimit: approvedTotal > HALF_YEAR_LEAVE_LIMIT_DAYS,
+      isNearLimit:
+        approvedTotal >= HALF_YEAR_LEAVE_WARN_DAYS &&
+        approvedTotal <= HALF_YEAR_LEAVE_LIMIT_DAYS,
+    };
+  };
+
+  return {
+    fiscalYear,
+    h1: buildRound(h1, carried.sickH1, carried.personalH1),
+    h2: buildRound(h2, carried.sickH2, carried.personalH2),
+  };
+}
+
+export interface CandidateHalfYearImpact {
+  round: HalfYearRoundStats;
+  candidateDays: number;
+  projectedApproved: number;
+  projectedWithPending: number;
+  exceedsApproved: boolean;
+  exceedsWithPending: boolean;
+}
+
+/**
+ * ประเมินผลกระทบของใบลาที่กำลังกรอกต่อเกณฑ์ 23 วันในรอบประเมินที่เกี่ยวข้อง (รองรับใบลาที่คร่อมรอบ 31 มี.ค.–1 เม.ย.)
+ */
+export function evaluateCandidateHalfYearImpact({
+  stats,
+  startDate,
+  endDate,
+  leaveType,
+  leaveDayPeriod = "full",
+  holidayMap = DEFAULT_THAI_HOLIDAYS,
+}: {
+  stats: FiscalHalfYearStatsResult;
+  startDate: string;
+  endDate: string;
+  leaveType: LeaveType;
+  leaveDayPeriod?: LeaveDayPeriod;
+  holidayMap?: Record<string, string>;
+}): CandidateHalfYearImpact[] {
+  if (leaveType !== "sick_leave" && leaveType !== "personal_leave") return [];
+  const impacts: CandidateHalfYearImpact[] = [];
+  for (const round of [stats.h1, stats.h2]) {
+    const candidateDays = countCandidateWorkingDaysInRange({
+      startDate,
+      endDate,
+      leaveType,
+      leaveDayPeriod,
+      rangeStart: round.startDate,
+      rangeEnd: round.endDate,
+      holidayMap,
+    });
+    if (candidateDays <= 0) continue;
+    const projectedApproved = roundLeaveDays(round.approvedTotal + candidateDays);
+    const projectedWithPending = roundLeaveDays(round.withPendingTotal + candidateDays);
+    impacts.push({
+      round,
+      candidateDays,
+      projectedApproved,
+      projectedWithPending,
+      exceedsApproved: projectedApproved > HALF_YEAR_LEAVE_LIMIT_DAYS,
+      exceedsWithPending: projectedWithPending > HALF_YEAR_LEAVE_LIMIT_DAYS,
+    });
+  }
+  return impacts;
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   formatThaiDateShort,
   getEffectiveLeaveDays,
   getFiscalYear,
+  getFiscalYearHalfYearRanges,
   getWorkingDatesBetween,
   isDeletableLeaveStatus,
   LEAVE_DAY_PERIOD_SHORT,
@@ -191,7 +192,25 @@ function mapRowToBalance(row: Record<string, unknown>): LeaveBalanceItem {
     userId: String(row.user_id),
     fiscalYear: Number(row.fiscal_year),
     sickDaysCarried: Number(row.sick_days_carried || 0),
+    sickDaysCarriedH1:
+      row.sick_days_carried_h1 !== undefined && row.sick_days_carried_h1 !== null
+        ? Number(row.sick_days_carried_h1)
+        : undefined,
+    sickDaysCarriedH2:
+      row.sick_days_carried_h2 !== undefined && row.sick_days_carried_h2 !== null
+        ? Number(row.sick_days_carried_h2)
+        : undefined,
     personalDaysCarried: Number(row.personal_days_carried || 0),
+    personalDaysCarriedH1:
+      row.personal_days_carried_h1 !== undefined &&
+      row.personal_days_carried_h1 !== null
+        ? Number(row.personal_days_carried_h1)
+        : undefined,
+    personalDaysCarriedH2:
+      row.personal_days_carried_h2 !== undefined &&
+      row.personal_days_carried_h2 !== null
+        ? Number(row.personal_days_carried_h2)
+        : undefined,
     maternityDaysCarried: Number(row.maternity_days_carried || 0),
     vacationAccumulatedDays: Number(row.vacation_accumulated_days || 0),
     vacationAnnualDays: Number(row.vacation_annual_days ?? 10),
@@ -442,26 +461,39 @@ export async function GET(req: NextRequest) {
     const fiscalYear = Number(searchParams.get("fiscalYear") || getFiscalYear());
     const userId = searchParams.get("userId") || "";
 
+    const { h1: fyH1, h2: fyH2 } = getFiscalYearHalfYearRanges(fiscalYear);
+
     let reqQuery = requireSupabase()
       .from("leave_requests")
       .select("*")
       .eq("fiscal_year", fiscalYear)
       .order("created_at", { ascending: false });
 
+    let boundaryQuery = requireSupabase()
+      .from("leave_requests")
+      .select("*")
+      .neq("fiscal_year", fiscalYear)
+      .lte("start_date", fyH2.endDate)
+      .gte("end_date", fyH1.startDate);
+
     if (userId) {
       reqQuery = reqQuery.eq("applicant_user_id", userId);
+      boundaryQuery = boundaryQuery.eq("applicant_user_id", userId);
     }
 
     const [
       { data: reqRows, error: reqErr },
+      { data: boundaryRows },
       { data: balRows, error: balErr },
       { data: mappingRows },
       { data: editorRows },
       { data: leaveRoleRows, error: leaveRoleErr },
       { rawHolidays, needsHolidayMigration },
       { error: v2ProbeErr },
+      { error: halfYearBalProbeErr },
     ] = await Promise.all([
       reqQuery,
+      boundaryQuery,
       requireSupabase()
         .from("leave_balances")
         .select("*")
@@ -481,6 +513,10 @@ export async function GET(req: NextRequest) {
         .from("leave_requests")
         .select("leave_day_period")
         .limit(1),
+      requireSupabase()
+        .from("leave_balances")
+        .select("sick_days_carried_h1")
+        .limit(1),
     ]);
 
     if (reqErr) {
@@ -491,6 +527,7 @@ export async function GET(req: NextRequest) {
           needsV2Migration: true,
           fiscalYear,
           requests: [],
+          boundaryRequests: [],
           balances: [],
           mappedUserIds: [],
           authorizedEditorIds: [],
@@ -506,6 +543,12 @@ export async function GET(req: NextRequest) {
 
     const needsV2Migration =
       needsHolidayMigration || Boolean(v2ProbeErr && isMissingV2SchemaError(v2ProbeErr));
+    const needsHalfYearBalanceMigration = Boolean(
+      halfYearBalProbeErr &&
+        (halfYearBalProbeErr.code === "42703" ||
+          halfYearBalProbeErr.code === "PGRST204" ||
+          /sick_days_carried_h1/i.test(halfYearBalProbeErr.message || ""))
+    );
 
     const mappedUserIds = Array.from(
       new Set(
@@ -527,9 +570,11 @@ export async function GET(req: NextRequest) {
       success: true,
       needsMigration: false,
       needsV2Migration,
+      needsHalfYearBalanceMigration,
       needsRoleMigration: Boolean(leaveRoleErr && isMissingTableError(leaveRoleErr)),
       fiscalYear,
       requests: (reqRows || []).map(mapRowToLeaveRequest),
+      boundaryRequests: (boundaryRows || []).map(mapRowToLeaveRequest),
       balances: (balRows || []).map(mapRowToBalance),
       mappedUserIds,
       authorizedEditorIds,

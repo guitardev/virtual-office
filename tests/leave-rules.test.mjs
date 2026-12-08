@@ -935,3 +935,191 @@ describe("Leave Digital Signature Sizing & Aspect-Ratio Preservation", () => {
     );
   });
 });
+
+describe("Half-Year 23-Day Rule (เกณฑ์ 23 วัน กิจ+ป่วย)", async () => {
+  const {
+    getFiscalYearHalfYearRanges,
+    getHalfYearRange,
+    resolveHalfYearCarriedDays,
+    calculateHalfYearSickPersonalStats,
+    evaluateCandidateHalfYearImpact,
+  } = await import("../lib/leave-utils.ts");
+
+  it("should map Thai fiscal year to H1 (Oct-Mar) and H2 (Apr-Sep) consistently", () => {
+    const fy2570 = getFiscalYearHalfYearRanges(2570);
+    assert.equal(fy2570.h1.startDate, "2026-10-01");
+    assert.equal(fy2570.h1.endDate, "2027-03-31");
+    assert.equal(fy2570.h2.startDate, "2027-04-01");
+    assert.equal(fy2570.h2.endDate, "2027-09-30");
+
+    assert.equal(getHalfYearRange("2026-12-08").round, 1);
+    assert.equal(getHalfYearRange("2027-02-15").round, 1);
+    assert.equal(getHalfYearRange("2027-05-01").round, 2);
+  });
+
+  it("should include carried days (both split H1/H2 and legacy fallback), pending leaves, and cross-year boundary leaves", () => {
+    // Legacy balance (no split columns): defaults carried days to H1
+    const legacyCarried = resolveHalfYearCarriedDays({
+      userId: "u1",
+      fiscalYear: 2570,
+      sickDaysCarried: 5,
+      personalDaysCarried: 2,
+      maternityDaysCarried: 0,
+      vacationAccumulatedDays: 0,
+      vacationAnnualDays: 10,
+      vacationDaysCarried: 0,
+    });
+    assert.deepEqual(legacyCarried, {
+      sickH1: 5,
+      sickH2: 0,
+      personalH1: 2,
+      personalH2: 0,
+    });
+
+    // Explicit H1/H2 balance
+    const splitBalance = {
+      userId: "u1",
+      fiscalYear: 2570,
+      sickDaysCarried: 7,
+      sickDaysCarriedH1: 4,
+      sickDaysCarriedH2: 3,
+      personalDaysCarried: 2,
+      personalDaysCarriedH1: 1,
+      personalDaysCarriedH2: 1,
+      maternityDaysCarried: 0,
+      vacationAccumulatedDays: 0,
+      vacationAnnualDays: 10,
+      vacationDaysCarried: 0,
+    };
+
+    const requests = [
+      // Cross fiscal year: 2026-09-29 (Tue) .. 2026-10-02 (Fri) => 2 days in FY 2570 H1 (Oct 1, Oct 2)
+      makeMockLeave({
+        id: "cross-fy",
+        applicantUserId: "u1",
+        fiscalYear: 2569,
+        leaveType: "sick_leave",
+        startDate: "2026-09-29",
+        endDate: "2026-10-02",
+        totalWorkingDays: 4,
+        status: "approved",
+      }),
+      // Cross half-year boundary: 2027-03-30 (Tue) .. 2027-04-02 (Fri) => 2 in H1, 2 in H2; then 2027-04-02 cancelled!
+      makeMockLeave({
+        id: "cross-hy",
+        applicantUserId: "u1",
+        fiscalYear: 2570,
+        leaveType: "personal_leave",
+        startDate: "2027-03-30",
+        endDate: "2027-04-02",
+        totalWorkingDays: 4,
+        cancelledDays: 1,
+        status: "approved",
+      }),
+      makeMockLeave({
+        id: "cross-hy-cancel",
+        applicantUserId: "u1",
+        fiscalYear: 2570,
+        leaveType: "cancel_leave",
+        cancelTargetLeaveId: "cross-hy",
+        startDate: "2027-04-02",
+        endDate: "2027-04-02",
+        totalWorkingDays: 1,
+        status: "approved",
+      }),
+      // Pending personal leave in H1: 3 days
+      makeMockLeave({
+        id: "pending-h1",
+        applicantUserId: "u1",
+        fiscalYear: 2570,
+        leaveType: "personal_leave",
+        startDate: "2026-11-10",
+        endDate: "2026-11-12",
+        totalWorkingDays: 3,
+        status: "pending_supervisor",
+      }),
+      // Vacation leave must NOT be counted in 23-day rule
+      makeMockLeave({
+        id: "vac-h1",
+        applicantUserId: "u1",
+        fiscalYear: 2570,
+        leaveType: "vacation_leave",
+        startDate: "2026-11-16",
+        endDate: "2026-11-20",
+        totalWorkingDays: 5,
+        status: "approved",
+      }),
+    ];
+
+    const stats = calculateHalfYearSickPersonalStats({
+      userId: "u1",
+      fiscalYear: 2570,
+      requests,
+      balance: splitBalance,
+    });
+
+    // H1: carried(4+1=5) + cross-fy(2) + cross-hy(2) = 9 approved; pending = 3 => withPending = 12
+    assert.equal(stats.h1.approvedSick, 2);
+    assert.equal(stats.h1.approvedPersonal, 2);
+    assert.equal(stats.h1.approvedTotal, 9);
+    assert.equal(stats.h1.pendingTotal, 3);
+    assert.equal(stats.h1.withPendingTotal, 12);
+
+    // H2: carried(3+1=4) + cross-hy(2 - 1 cancelled on Apr 2 = 1) = 5 approved
+    assert.equal(stats.h2.approvedPersonal, 1);
+    assert.equal(stats.h2.approvedTotal, 5);
+  });
+
+  it("should evaluate candidate leave split across H1/H2 boundary without false positives and flag pending overages", () => {
+    const fyStats = calculateHalfYearSickPersonalStats({
+      userId: "u2",
+      fiscalYear: 2570,
+      requests: [
+        makeMockLeave({
+          id: "h1-20",
+          applicantUserId: "u2",
+          fiscalYear: 2570,
+          leaveType: "sick_leave",
+          startDate: "2026-11-02",
+          endDate: "2026-11-27",
+          totalWorkingDays: 20,
+          status: "approved",
+        }),
+        makeMockLeave({
+          id: "h1-pend-2",
+          applicantUserId: "u2",
+          fiscalYear: 2570,
+          leaveType: "personal_leave",
+          startDate: "2026-12-01",
+          endDate: "2026-12-02",
+          totalWorkingDays: 2,
+          status: "pending_verifier",
+        }),
+      ],
+      balance: null,
+    });
+
+    // Candidate crosses Mar 30 .. Apr 2, 2027 (2 days in H1, 2 days in H2)
+    const impacts = evaluateCandidateHalfYearImpact({
+      stats: fyStats,
+      startDate: "2027-03-30",
+      endDate: "2027-04-02",
+      leaveType: "personal_leave",
+    });
+
+    assert.equal(impacts.length, 2);
+    // H1: 20 approved + 2 candidate = 22 (NOT > 23), but 20+2(pending)+2(candidate) = 24 (> 23!)
+    assert.equal(impacts[0].round.round, 1);
+    assert.equal(impacts[0].candidateDays, 2);
+    assert.equal(impacts[0].projectedApproved, 22);
+    assert.equal(impacts[0].exceedsApproved, false);
+    assert.equal(impacts[0].projectedWithPending, 24);
+    assert.equal(impacts[0].exceedsWithPending, true);
+
+    // H2: 0 + 2 = 2
+    assert.equal(impacts[1].round.round, 2);
+    assert.equal(impacts[1].candidateDays, 2);
+    assert.equal(impacts[1].projectedApproved, 2);
+    assert.equal(impacts[1].exceedsApproved, false);
+  });
+});

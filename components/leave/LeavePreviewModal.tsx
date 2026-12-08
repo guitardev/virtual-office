@@ -9,12 +9,20 @@ import {
   resolveLeaveAttachmentUrl,
 } from "@/lib/leave-utils";
 
+export interface LeaveHalfYearNotice {
+  title: string;
+  detail: string;
+  isOver: boolean;
+  isNear: boolean;
+}
+
 interface LeavePreviewModalProps {
   leave: LeaveRequestItem;
   onClose: () => void;
   onDownloadDocx: (leave: LeaveRequestItem) => void;
   onDownloadPdf: (leave: LeaveRequestItem) => void;
   downloadingId?: string | null;
+  halfYearNotice?: LeaveHalfYearNotice | null;
 }
 
 export default function LeavePreviewModal({
@@ -23,6 +31,7 @@ export default function LeavePreviewModal({
   onDownloadDocx,
   onDownloadPdf,
   downloadingId,
+  halfYearNotice,
 }: LeavePreviewModalProps) {
   const typeMeta = LEAVE_TYPE_META[leave.leaveType];
   const statusMeta = LEAVE_STATUS_META[leave.status];
@@ -121,7 +130,21 @@ export default function LeavePreviewModal({
         </div>
 
         {/* Scrollable A4 Paper Preview */}
-        <div className="flex-1 overflow-auto p-4 sm:p-6 flex justify-center print:p-0 print:overflow-visible">
+        <div className="flex-1 overflow-auto p-4 sm:p-6 flex flex-col items-center gap-4 print:p-0 print:overflow-visible">
+          {halfYearNotice && (
+            <div
+              className={`w-full max-w-[210mm] rounded-xl border px-4 py-3 text-xs print:hidden ${
+                halfYearNotice.isOver
+                  ? "bg-rose-50 border-rose-300 text-rose-900"
+                  : halfYearNotice.isNear
+                    ? "bg-amber-50 border-amber-300 text-amber-900"
+                    : "bg-sky-50 border-sky-200 text-sky-900"
+              }`}
+            >
+              <div className="font-bold">{halfYearNotice.title}</div>
+              <div className="mt-0.5">{halfYearNotice.detail}</div>
+            </div>
+          )}
           <div className="max-w-full overflow-x-auto">
             <LeaveFormPrintView leave={leave} />
           </div>

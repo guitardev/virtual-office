@@ -7,18 +7,24 @@ import { downloadLeaveDocx } from "@/lib/leave-docx-export";
 import { downloadLeavePdf } from "@/lib/leave-pdf-export";
 import { uploadSmartFile } from "@/lib/smart-upload";
 import {
+  calculateHalfYearSickPersonalStats,
   calculateLeavePeriodDetails,
   canUserDeleteInactiveLeave,
   countWorkingDaysInRange,
   DEFAULT_LEAVE_ORDER_OPERATOR,
   detectLeaveOverlap,
+  evaluateCandidateHalfYearImpact,
   findLatestApprovedGeneralLeave,
+  FiscalHalfYearStatsResult,
   formatThaiDateFull,
   formatThaiDateShort,
   getEffectiveLeaveDays,
   getFiscalYear,
+  getFiscalYearHalfYearRanges,
   getHalfYearRange,
   getTodayIsoDate,
+  HALF_YEAR_LEAVE_LIMIT_DAYS,
+  HALF_YEAR_LEAVE_WARN_DAYS,
   isDeletableLeaveStatus,
   LEAVE_DAY_PERIOD_LABELS,
   LEAVE_DAY_PERIOD_SHORT,
@@ -30,6 +36,7 @@ import {
   LeaveRequestItem,
   LeaveType,
   normalizeAndValidateLastLeave,
+  resolveHalfYearCarriedDays,
   resolveLeaveAttachmentUrl,
   SOLE_LEAVE_APPROVER,
 } from "@/lib/leave-utils";
@@ -39,7 +46,7 @@ import {
   ThaiHolidayItem,
 } from "@/lib/thai-holidays";
 import LeaveSignaturePad from "./LeaveSignaturePad";
-import LeavePreviewModal from "./LeavePreviewModal";
+import LeavePreviewModal, { LeaveHalfYearNotice } from "./LeavePreviewModal";
 import LeaveControlRegisterModal from "./LeaveControlRegisterModal";
 import PreloadSkeleton from "@/components/ui/PreloadSkeleton";
 
@@ -164,6 +171,13 @@ CREATE TABLE IF NOT EXISTS public.leave_authorized_roles (
   UNIQUE (user_id)
 );`;
 
+const LEAVE_HALF_YEAR_BALANCE_SQL = `-- รันคำสั่งในไฟล์ supabase/migrations/20261208000001_add_half_year_leave_balances.sql ใน Supabase SQL Editor
+ALTER TABLE public.leave_balances
+  ADD COLUMN IF NOT EXISTS sick_days_carried_h1 numeric(5,1) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS sick_days_carried_h2 numeric(5,1) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS personal_days_carried_h1 numeric(5,1) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS personal_days_carried_h2 numeric(5,1) NOT NULL DEFAULT 0;`;
+
 interface LeaveAuthorizedRoleItem {
   id: string;
   userId: string;
@@ -266,8 +280,11 @@ export default function LeavePage() {
   const [loading, setLoading] = useState(true);
   const [needsMigration, setNeedsMigration] = useState(false);
   const [needsV2Migration, setNeedsV2Migration] = useState(false);
+  const [needsHalfYearBalanceMigration, setNeedsHalfYearBalanceMigration] =
+    useState(false);
   const [needsRoleMigration, setNeedsRoleMigration] = useState(false);
   const [requests, setRequests] = useState<LeaveRequestItem[]>([]);
+  const [boundaryRequests, setBoundaryRequests] = useState<LeaveRequestItem[]>([]);
   const [balances, setBalances] = useState<LeaveBalanceItem[]>([]);
   const [mappedUserIds, setMappedUserIds] = useState<string[]>([]);
   const [authorizedEditorIds, setAuthorizedEditorIds] = useState<string[]>([]);
@@ -348,6 +365,9 @@ export default function LeavePage() {
   // Summary / Balance / Holiday management
   const [summarySearch, setSummarySearch] = useState("");
   const [summaryDivisionFilter, setSummaryDivisionFilter] = useState("all");
+  const [summaryRuleFilter, setSummaryRuleFilter] = useState<
+    "all" | "near_or_over" | "over"
+  >("all");
   const [showHolidayPanel, setShowHolidayPanel] = useState(false);
   const [newHolidayDate, setNewHolidayDate] = useState("");
   const [newHolidayName, setNewHolidayName] = useState("");
@@ -359,7 +379,11 @@ export default function LeavePage() {
   } | null>(null);
   const [balanceForm, setBalanceForm] = useState({
     sickDaysCarried: 0,
+    sickDaysCarriedH1: 0,
+    sickDaysCarriedH2: 0,
     personalDaysCarried: 0,
+    personalDaysCarriedH1: 0,
+    personalDaysCarriedH2: 0,
     maternityDaysCarried: 0,
     vacationAccumulatedDays: 0,
     vacationAnnualDays: 10,
@@ -525,8 +549,14 @@ export default function LeavePage() {
       if (data?.success) {
         setNeedsMigration(Boolean(data.needsMigration));
         setNeedsV2Migration(Boolean(data.needsV2Migration));
+        setNeedsHalfYearBalanceMigration(
+          Boolean(data.needsHalfYearBalanceMigration)
+        );
         setNeedsRoleMigration(Boolean(data.needsRoleMigration));
         setRequests(Array.isArray(data.requests) ? data.requests : []);
+        setBoundaryRequests(
+          Array.isArray(data.boundaryRequests) ? data.boundaryRequests : []
+        );
         setBalances(Array.isArray(data.balances) ? data.balances : []);
         setMappedUserIds(
           Array.isArray(data.mappedUserIds) ? data.mappedUserIds : []
@@ -754,16 +784,123 @@ export default function LeavePage() {
     setLastLeaveDays(calc.totalWorkingDays > 0 ? String(calc.totalWorkingDays) : "");
   };
 
-  // Compute current user's stats in fiscalYear + half-year 23-day rule (boundary-safe + effectiveDays)
+  const allHalfYearRequests = useMemo(
+    () => [...requests, ...boundaryRequests],
+    [requests, boundaryRequests]
+  );
+
+  const halfYearStatsByUser = useMemo(() => {
+    const map = new Map<string, FiscalHalfYearStatsResult>();
+    const userIds = new Set<string>();
+    if (currentUser?.id) userIds.add(currentUser.id);
+    for (const m of members) {
+      if (m.id) userIds.add(m.id);
+    }
+    for (const r of allHalfYearRequests) {
+      if (r.applicantUserId) userIds.add(r.applicantUserId);
+    }
+    for (const uid of userIds) {
+      const bal = balances.find((b) => b.userId === uid) || null;
+      map.set(
+        uid,
+        calculateHalfYearSickPersonalStats({
+          userId: uid,
+          fiscalYear,
+          requests: allHalfYearRequests,
+          balance: bal,
+          holidayMap,
+        })
+      );
+    }
+    return map;
+  }, [allHalfYearRequests, balances, currentUser?.id, fiscalYear, holidayMap, members]);
+
+  const getLeaveHalfYearNotice = useCallback(
+    (leave: LeaveRequestItem): LeaveHalfYearNotice | null => {
+      if (
+        leave.leaveType !== "sick_leave" &&
+        leave.leaveType !== "personal_leave"
+      ) {
+        return null;
+      }
+      const targetFy = leave.fiscalYear || fiscalYear;
+      const bal =
+        targetFy === fiscalYear
+          ? balances.find((b) => b.userId === leave.applicantUserId) || null
+          : null;
+      const stats = calculateHalfYearSickPersonalStats({
+        userId: leave.applicantUserId,
+        fiscalYear: targetFy,
+        requests: allHalfYearRequests,
+        balance: bal,
+        holidayMap,
+        excludeLeaveId: leave.status === "approved" ? undefined : leave.id,
+      });
+
+      const rounds = [stats.h1, stats.h2];
+      const impacted = rounds
+        .map((round) => {
+          const daysInRound =
+            leave.status === "approved"
+              ? 0
+              : countWorkingDaysInRange(
+                  leave,
+                  round.startDate,
+                  round.endDate,
+                  holidayMap
+                );
+          const projected = Math.round((round.approvedTotal + daysInRound) * 10) / 10;
+          return {
+            round,
+            daysInRound,
+            projected,
+          };
+        })
+        .filter((x) => x.daysInRound > 0 || x.round.isOverLimit || x.round.isNearLimit);
+
+      if (impacted.length === 0) return null;
+
+      const primary =
+        impacted.find((x) => x.projected > HALF_YEAR_LEAVE_LIMIT_DAYS) ||
+        impacted.find((x) => x.projected >= HALF_YEAR_LEAVE_WARN_DAYS) ||
+        impacted[0];
+
+      const isOver = primary.projected > HALF_YEAR_LEAVE_LIMIT_DAYS;
+      const isNear =
+        !isOver && primary.projected >= HALF_YEAR_LEAVE_WARN_DAYS;
+
+      if (!isOver && !isNear && primary.daysInRound <= 0) return null;
+
+      const statusLabel =
+        leave.status === "approved"
+          ? `ยอดลากิจ+ป่วยใน${primary.round.label} รวม ${primary.projected} / ${HALF_YEAR_LEAVE_LIMIT_DAYS} วันทำการ`
+          : `หากอนุญาตใบนี้ (+${primary.daysInRound} วัน) ยอดลากิจ+ป่วยใน${primary.round.label} จะเป็น ${primary.projected} / ${HALF_YEAR_LEAVE_LIMIT_DAYS} วันทำการ`;
+      const pendingSuffix =
+        primary.round.pendingTotal > 0
+          ? ` (มีใบลาอื่นรออนุมัติอีก ${primary.round.pendingTotal} วัน)`
+          : "";
+
+      return {
+        title: isOver
+          ? "⚠️ เกินเกณฑ์ 23 วันทำการ (กิจ+ป่วย)"
+          : isNear
+            ? "📋 ใกล้ถึงเกณฑ์ 23 วันทำการ (กิจ+ป่วย)"
+            : "📋 สถิติเกณฑ์ 23 วัน (กิจ+ป่วย)",
+        detail: `${statusLabel}${pendingSuffix}`,
+        isOver,
+        isNear,
+      };
+    },
+    [allHalfYearRequests, balances, fiscalYear, holidayMap]
+  );
+
+  // Compute current user's stats in fiscalYear + half-year 23-day rule (boundary-safe + effectiveDays + carried)
   const myStats = useMemo(() => {
     const bal = balances.find((b) => b.userId === currentUser?.id);
     let sick = bal?.sickDaysCarried || 0;
     let personal = bal?.personalDaysCarried || 0;
     let maternity = bal?.maternityDaysCarried || 0;
     let vacation = bal?.vacationDaysCarried || 0;
-
-    const halfYear = getHalfYearRange(startDate);
-    let halfYearSickPersonal = 0;
 
     for (const r of myRequests) {
       if (r.status !== "approved" || r.leaveType === "cancel_leave") continue;
@@ -774,16 +911,67 @@ export default function LeavePage() {
       else if (r.leaveType === "personal_leave") personal += eff;
       else if (r.leaveType === "maternity_leave") maternity += eff;
       else if (r.leaveType === "vacation_leave") vacation += eff;
-
-      if (r.leaveType === "sick_leave" || r.leaveType === "personal_leave") {
-        halfYearSickPersonal += countWorkingDaysInRange(
-          r,
-          halfYear.startDate,
-          halfYear.endDate,
-          holidayMap
-        );
-      }
     }
+
+    const fyStats = currentUser?.id
+      ? calculateHalfYearSickPersonalStats({
+          userId: currentUser.id,
+          fiscalYear,
+          requests: allHalfYearRequests,
+          balance: bal,
+          holidayMap,
+          excludeLeaveId: editingReturnedLeave?.id,
+        })
+      : {
+          fiscalYear,
+          ...getFiscalYearHalfYearRanges(fiscalYear),
+          h1: {
+            ...getFiscalYearHalfYearRanges(fiscalYear).h1,
+            carriedSick: 0,
+            carriedPersonal: 0,
+            approvedSick: 0,
+            approvedPersonal: 0,
+            pendingSick: 0,
+            pendingPersonal: 0,
+            approvedTotal: 0,
+            pendingTotal: 0,
+            withPendingTotal: 0,
+            remainingBeforeExceed: HALF_YEAR_LEAVE_LIMIT_DAYS,
+            isOverLimit: false,
+            isNearLimit: false,
+          },
+          h2: {
+            ...getFiscalYearHalfYearRanges(fiscalYear).h2,
+            carriedSick: 0,
+            carriedPersonal: 0,
+            approvedSick: 0,
+            approvedPersonal: 0,
+            pendingSick: 0,
+            pendingPersonal: 0,
+            approvedTotal: 0,
+            pendingTotal: 0,
+            withPendingTotal: 0,
+            remainingBeforeExceed: HALF_YEAR_LEAVE_LIMIT_DAYS,
+            isOverLimit: false,
+            isNearLimit: false,
+          },
+        };
+
+    const formDateInSelectedFy = getFiscalYear(startDate) === fiscalYear;
+    const todayFy = getFiscalYear();
+    const targetRoundNum: 1 | 2 =
+      activeTab === "form" &&
+      (leaveType === "sick_leave" || leaveType === "personal_leave") &&
+      formDateInSelectedFy
+        ? getHalfYearRange(startDate).round
+        : fiscalYear === todayFy
+          ? getHalfYearRange(getTodayIsoDate()).round
+          : fyStats.h2.approvedTotal > 0 || fyStats.h2.pendingTotal > 0
+            ? 2
+            : 1;
+
+    const activeRound = targetRoundNum === 1 ? fyStats.h1 : fyStats.h2;
+    const otherRound = targetRoundNum === 1 ? fyStats.h2 : fyStats.h1;
 
     const vacationEntitled =
       (bal?.vacationAccumulatedDays ?? vacationAccumulatedDays) +
@@ -805,8 +993,11 @@ export default function LeavePage() {
       personal: Math.round(personal * 10) / 10,
       maternity: Math.round(maternity * 10) / 10,
       vacation: Math.round(vacation * 10) / 10,
-      halfYearLabel: halfYear.label,
-      halfYearSickPersonal: Math.round(halfYearSickPersonal * 10) / 10,
+      halfYearLabel: activeRound.label,
+      halfYearSickPersonal: activeRound.approvedTotal,
+      activeRound,
+      otherRound,
+      fyHalfYearStats: fyStats,
       vacationEntitled: Math.round(vacationEntitled * 10) / 10,
       vacationRemaining,
       pendingCount,
@@ -815,20 +1006,64 @@ export default function LeavePage() {
     balances,
     currentUser?.id,
     myRequests,
+    fiscalYear,
+    allHalfYearRequests,
+    holidayMap,
+    editingReturnedLeave?.id,
+    activeTab,
+    leaveType,
     startDate,
     vacationAccumulatedDays,
     vacationAnnualDays,
-    holidayMap,
   ]);
 
-  const projectedHalfYear =
-    Math.round(
-      (myStats.halfYearSickPersonal +
-        (leaveType === "sick_leave" || leaveType === "personal_leave"
-          ? totalWorkingDays
-          : 0)) *
-      10
-    ) / 10;
+  const candidateHalfYearImpacts = useMemo(() => {
+    if (
+      !currentUser?.id ||
+      (leaveType !== "sick_leave" && leaveType !== "personal_leave")
+    ) {
+      return [];
+    }
+    const candidateFy = getFiscalYear(startDate);
+    const candidateStats =
+      candidateFy === fiscalYear
+        ? myStats.fyHalfYearStats
+        : calculateHalfYearSickPersonalStats({
+            userId: currentUser.id,
+            fiscalYear: candidateFy,
+            requests: allHalfYearRequests,
+            balance: null,
+            holidayMap,
+            excludeLeaveId: editingReturnedLeave?.id,
+          });
+    return evaluateCandidateHalfYearImpact({
+      stats: candidateStats,
+      startDate,
+      endDate,
+      leaveType,
+      leaveDayPeriod,
+      holidayMap,
+    });
+  }, [
+    currentUser?.id,
+    leaveType,
+    startDate,
+    endDate,
+    leaveDayPeriod,
+    fiscalYear,
+    myStats.fyHalfYearStats,
+    allHalfYearRequests,
+    holidayMap,
+    editingReturnedLeave?.id,
+  ]);
+
+  const candidateImpactsOverLimit = useMemo(
+    () =>
+      candidateHalfYearImpacts.filter(
+        (imp) => imp.exceedsApproved || imp.exceedsWithPending
+      ),
+    [candidateHalfYearImpacts]
+  );
 
   const isVacationOverQuota =
     leaveType === "vacation_leave" && totalWorkingDays > myStats.vacationRemaining;
@@ -1242,6 +1477,18 @@ export default function LeavePage() {
 
   const handleSaveBalance = async () => {
     if (!currentUser || !balanceModalUser) return;
+    const totalSick =
+      Math.round(
+        ((balanceForm.sickDaysCarriedH1 || 0) +
+          (balanceForm.sickDaysCarriedH2 || 0)) *
+          10
+      ) / 10;
+    const totalPersonal =
+      Math.round(
+        ((balanceForm.personalDaysCarriedH1 || 0) +
+          (balanceForm.personalDaysCarriedH2 || 0)) *
+          10
+      ) / 10;
     try {
       const res = await fetch("/api/leave/balances", {
         method: "POST",
@@ -1250,6 +1497,8 @@ export default function LeavePage() {
           userId: balanceModalUser.userId,
           fiscalYear,
           ...balanceForm,
+          sickDaysCarried: totalSick,
+          personalDaysCarried: totalPersonal,
           actorId: currentUser.id,
           actorRole: currentUserRole,
           actorName: currentUser.name,
@@ -1259,6 +1508,9 @@ export default function LeavePage() {
       if (!res.ok || !data.success) {
         showToast(`❌ ${data?.error || "บันทึกยอดวันลาไม่สำเร็จ"}`);
         return;
+      }
+      if (data.needsHalfYearBalanceMigration) {
+        setNeedsHalfYearBalanceMigration(true);
       }
       showToast("✅ บันทึกยอดวันลาสะสมเรียบร้อยแล้ว");
       setBalanceModalUser(null);
@@ -1439,13 +1691,35 @@ export default function LeavePage() {
       if (summaryDivisionFilter !== "all" && m.division !== summaryDivisionFilter) {
         return false;
       }
+      if (summaryRuleFilter !== "all") {
+        const st = halfYearStatsByUser.get(m.id);
+        const maxApproved = Math.max(
+          st?.h1.approvedTotal || 0,
+          st?.h2.approvedTotal || 0
+        );
+        if (summaryRuleFilter === "over" && maxApproved <= HALF_YEAR_LEAVE_LIMIT_DAYS) {
+          return false;
+        }
+        if (
+          summaryRuleFilter === "near_or_over" &&
+          maxApproved < HALF_YEAR_LEAVE_WARN_DAYS
+        ) {
+          return false;
+        }
+      }
       if (q) {
         const hay = `${m.name} ${m.position || ""} ${m.division || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [members, summaryDivisionFilter, summarySearch]);
+  }, [
+    members,
+    summaryDivisionFilter,
+    summaryRuleFilter,
+    summarySearch,
+    halfYearStatsByUser,
+  ]);
 
   const handleDownloadDocx = async (leave: LeaveRequestItem) => {
     setDownloadingId(`${leave.id}:docx`);
@@ -1549,9 +1823,9 @@ export default function LeavePage() {
               📋 เกณฑ์ 23 วัน (กิจ+ป่วย)
             </span>
             <span
-              className={`text-[11px] font-bold ${myStats.halfYearSickPersonal > 23
+              className={`text-[11px] font-bold ${myStats.activeRound.isOverLimit
                 ? "text-rose-600 dark:text-rose-400"
-                : myStats.halfYearSickPersonal >= 18
+                : myStats.activeRound.isNearLimit
                   ? "text-amber-600 dark:text-amber-400"
                   : "text-indigo-600 dark:text-indigo-400"
                 }`}
@@ -1561,17 +1835,23 @@ export default function LeavePage() {
           </div>
           <div className="mt-2.5 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
             <div
-              className={`h-full rounded-full transition-all ${myStats.halfYearSickPersonal > 23
+              className={`h-full rounded-full transition-all ${myStats.activeRound.isOverLimit
                 ? "bg-rose-500"
-                : myStats.halfYearSickPersonal >= 18
+                : myStats.activeRound.isNearLimit
                   ? "bg-amber-500"
                   : "bg-indigo-600"
                 }`}
               style={{ width: `${halfYearPct}%` }}
             />
           </div>
-          <div className="text-[11px] text-slate-400 mt-1.5 truncate">
-            {myStats.halfYearLabel} • กิจปีนี้ {myStats.personal} วัน
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 truncate">
+            {myStats.halfYearLabel}
+            {myStats.activeRound.pendingTotal > 0
+              ? ` · รออนุมัติ +${myStats.activeRound.pendingTotal} (รวม ${myStats.activeRound.withPendingTotal})`
+              : ""}
+          </div>
+          <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+            {myStats.otherRound.shortLabel}: {myStats.otherRound.approvedTotal}/23 วัน • กิจปีนี้ {myStats.personal} วัน
           </div>
         </div>
 
@@ -2123,14 +2403,33 @@ export default function LeavePage() {
             </div>
           )}
 
-          {/* เตือนเงื่อนไข 23 วันทำการ */}
+          {/* เตือนเงื่อนไข 23 วันทำการ (คำนวณแยกรอบ 6 เดือน + รวมยอดยกมา + แสดงใบลาที่รออนุมัติ) */}
           {(leaveType === "sick_leave" || leaveType === "personal_leave") &&
-            projectedHalfYear > 23 && (
-              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
-                ⚠️ <strong>แจ้งเตือนตามระเบียบ:</strong> เมื่อรวมการลาครั้งนี้ (
-                {totalWorkingDays} วัน) ยอดลากิจ + ลาป่วยใน{myStats.halfYearLabel}
-                จะรวมเป็น <strong>{projectedHalfYear} วันทำการ</strong> ซึ่งเกินเกณฑ์ 23
-                วันทำการสำหรับการพิจารณาเลื่อนขั้นเงินเดือน/ค่าจ้าง
+            candidateImpactsOverLimit.length > 0 && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                {candidateImpactsOverLimit.map((imp) => (
+                  <div key={imp.round.round}>
+                    ⚠️ <strong>แจ้งเตือนตามระเบียบ ({imp.round.label}):</strong>{" "}
+                    {imp.exceedsApproved ? (
+                      <>
+                        เมื่อรวมการลาครั้งนี้เฉพาะส่วนในรอบนี้ ({imp.candidateDays} วัน)
+                        ยอดลากิจ + ลาป่วยที่อนุมัติแล้ว/ยกมาจะรวมเป็น{" "}
+                        <strong>{imp.projectedApproved} วันทำการ</strong>{" "}
+                        {imp.round.pendingTotal > 0
+                          ? `(และหากรวมคำขอที่รออนุมัติอีก ${imp.round.pendingTotal} วัน จะเป็น ${imp.projectedWithPending} วันทำการ) `
+                          : ""}
+                        ซึ่งเกินเกณฑ์ 23 วันทำการสำหรับการพิจารณาเลื่อนขั้นเงินเดือน/ค่าจ้าง
+                      </>
+                    ) : (
+                      <>
+                        ยอดอนุมัติแล้ว + ครั้งนี้ ({imp.candidateDays} วัน) อยู่ที่{" "}
+                        <strong>{imp.projectedApproved} วันทำการ</strong>{" "}
+                        แต่เมื่อรวมคำขออื่นที่รออนุมัติอยู่ ({imp.round.pendingTotal} วัน) จะรวมเป็น{" "}
+                        <strong>{imp.projectedWithPending} วันทำการ</strong> ซึ่งเกินเกณฑ์ 23 วันทำการ
+                      </>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
 
@@ -2821,6 +3120,7 @@ export default function LeavePage() {
               const typeMeta = LEAVE_TYPE_META[item.leaveType];
               const statusMeta = LEAVE_STATUS_META[item.status];
               const attachHref = resolveLeaveAttachmentUrl(item.attachmentUrl);
+              const halfYearNotice = getLeaveHalfYearNotice(item);
               const canReturnItem =
                 (item.status === "pending_verifier" && isVerifier) ||
                 (item.status === "pending_supervisor" &&
@@ -2889,6 +3189,18 @@ export default function LeavePage() {
                     {item.syncNote && (
                       <div className="text-xs text-slate-500 dark:text-slate-400">
                         ⏱️ Attendance: {item.syncNote}
+                      </div>
+                    )}
+
+                    {halfYearNotice && (halfYearNotice.isOver || halfYearNotice.isNear) && (
+                      <div
+                        className={`text-xs font-medium px-2.5 py-1 rounded-lg border inline-block ${
+                          halfYearNotice.isOver
+                            ? "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60"
+                            : "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60"
+                        }`}
+                      >
+                        {halfYearNotice.title}: {halfYearNotice.detail}
                       </div>
                     )}
 
@@ -3024,6 +3336,29 @@ export default function LeavePage() {
             />
           ) : (
             <>
+              {needsHalfYearBalanceMigration && isAdmin && (
+                <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-2xl p-4 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3 flex-wrap">
+                  <div>
+                    <div className="font-bold">
+                      ℹ️ แนะนำอัปเดตคอลัมน์ยอดยกมาแยกรอบ 1 / รอบ 2 บนตาราง leave_balances
+                    </div>
+                    <div className="opacity-85 mt-0.5">
+                      รัน SQL ใน <code>supabase/migrations/20261208000001_add_half_year_leave_balances.sql</code> เพื่อให้บันทึกลาป่วย/ลากิจยกมาแยกรอบประเมิน 6 เดือนได้ถาวร
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(LEAVE_HALF_YEAR_BALANCE_SQL);
+                      showToast("📋 คัดลอก SQL เพิ่มคอลัมน์ยอดยกมารอบ 1/2 แล้ว");
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 cursor-pointer"
+                  >
+                    📋 คัดลอก SQL ยอดยกมารอบ 1/2
+                  </button>
+                </div>
+              )}
+
               <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
                 <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
                   <div>
@@ -3031,7 +3366,7 @@ export default function LeavePage() {
                       สรุปวันลาประจำปีงบประมาณ {fiscalYear}
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      คำนวณยอดสุทธิ (หักวันที่ขอยกเลิกวันลาแล้ว) · คลิก &ldquo;ตั้งค่ายอดยกมา&rdquo; เพื่อกำหนดวันลาสะสมตั้งต้น
+                      คำนวณยอดสุทธิ (หักวันที่ขอยกเลิกวันลาแล้ว) · แสดงเกณฑ์ 23 วัน (กิจ+ป่วย) แยกรอบ 1 / รอบ 2 · คลิก &ldquo;ตั้งค่ายอดยกมา&rdquo; เพื่อกำหนดวันลาสะสมตั้งต้น
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -3054,6 +3389,20 @@ export default function LeavePage() {
                         </option>
                       ))}
                     </select>
+                    <select
+                      aria-label="กรองตามเกณฑ์ 23 วัน"
+                      value={summaryRuleFilter}
+                      onChange={(e) =>
+                        setSummaryRuleFilter(
+                          e.target.value as "all" | "near_or_over" | "over"
+                        )
+                      }
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                    >
+                      <option value="all">เกณฑ์ 23 วัน: ทั้งหมด</option>
+                      <option value="near_or_over">ใกล้ถึง/เกิน 23 วัน (≥18 วัน)</option>
+                      <option value="over">เกินเกณฑ์ 23 วัน (&gt;23 วัน)</option>
+                    </select>
                   </div>
                 </div>
 
@@ -3064,6 +3413,8 @@ export default function LeavePage() {
                         <th className="px-4 py-3">ชื่อ-สกุล</th>
                         <th className="px-4 py-3 text-center">ป่วย</th>
                         <th className="px-4 py-3 text-center">กิจส่วนตัว</th>
+                        <th className="px-4 py-3 text-center">รอบ 1 (กิจ+ป่วย)</th>
+                        <th className="px-4 py-3 text-center">รอบ 2 (กิจ+ป่วย)</th>
                         <th className="px-4 py-3 text-center">คลอดบุตร</th>
                         <th className="px-4 py-3 text-center">พักผ่อน (ใช้/สิทธิ)</th>
                         <th className="px-4 py-3 text-center">เครื่องสแกน</th>
@@ -3073,6 +3424,15 @@ export default function LeavePage() {
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {filteredSummaryMembers.map((m) => {
                         const bal = balances.find((b) => b.userId === m.id);
+                        const fyStats =
+                          halfYearStatsByUser.get(m.id) ||
+                          calculateHalfYearSickPersonalStats({
+                            userId: m.id,
+                            fiscalYear,
+                            requests: allHalfYearRequests,
+                            balance: bal || null,
+                            holidayMap,
+                          });
                         const userApproved = requests.filter(
                           (r) =>
                             r.applicantUserId === m.id &&
@@ -3104,6 +3464,32 @@ export default function LeavePage() {
                           (bal?.vacationAnnualDays ?? 10);
                         const isMapped = mappedUserIds.includes(m.id);
 
+                        const renderHalfYearCell = (round: {
+                          approvedTotal: number;
+                          pendingTotal: number;
+                          isOverLimit: boolean;
+                          isNearLimit: boolean;
+                        }) => (
+                          <div className="inline-flex flex-col items-center">
+                            <span
+                              className={`text-xs font-bold px-2 py-0.5 rounded-full border ${
+                                round.isOverLimit
+                                  ? "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800"
+                                  : round.isNearLimit
+                                    ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800"
+                                    : "bg-slate-50 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                              }`}
+                            >
+                              {round.approvedTotal} / 23
+                            </span>
+                            {round.pendingTotal > 0 && (
+                              <span className="text-[10px] text-slate-400 mt-0.5">
+                                +{round.pendingTotal} รออนุมัติ
+                              </span>
+                            )}
+                          </div>
+                        );
+
                         return (
                           <tr
                             key={m.id}
@@ -3122,6 +3508,12 @@ export default function LeavePage() {
                             </td>
                             <td className="px-4 py-3 text-center text-slate-700 dark:text-slate-200">
                               {personal}
+                            </td>
+                            <td className="px-4 py-3 text-center">
+                              {renderHalfYearCell(fyStats.h1)}
+                            </td>
+                            <td className="px-4 py-3 text-center">
+                              {renderHalfYearCell(fyStats.h2)}
                             </td>
                             <td className="px-4 py-3 text-center text-slate-700 dark:text-slate-200">
                               {maternity}
@@ -3152,14 +3544,19 @@ export default function LeavePage() {
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    const carried = resolveHalfYearCarriedDays(bal);
                                     setBalanceModalUser({
                                       userId: m.id,
                                       name: m.name,
                                     });
                                     setBalanceForm({
                                       sickDaysCarried: bal?.sickDaysCarried || 0,
+                                      sickDaysCarriedH1: carried.sickH1,
+                                      sickDaysCarriedH2: carried.sickH2,
                                       personalDaysCarried:
                                         bal?.personalDaysCarried || 0,
+                                      personalDaysCarriedH1: carried.personalH1,
+                                      personalDaysCarriedH2: carried.personalH2,
                                       maternityDaysCarried:
                                         bal?.maternityDaysCarried || 0,
                                       vacationAccumulatedDays:
@@ -3913,6 +4310,25 @@ export default function LeavePage() {
               )}
             </div>
 
+            {(() => {
+              const notice = getLeaveHalfYearNotice(actionModal.leave);
+              if (!notice) return null;
+              return (
+                <div
+                  className={`rounded-xl border px-3 py-2.5 text-xs ${
+                    notice.isOver
+                      ? "bg-rose-50 border-rose-300 text-rose-900 dark:bg-rose-950/40 dark:border-rose-800 dark:text-rose-200"
+                      : notice.isNear
+                        ? "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200"
+                        : "bg-slate-50 border-slate-200 text-slate-700 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-200"
+                  }`}
+                >
+                  <div className="font-bold">{notice.title}</div>
+                  <div className="mt-0.5">{notice.detail}</div>
+                </div>
+              );
+            })()}
+
             {actionModal.action === "order" && (
               <div className="flex gap-3">
                 <button
@@ -4000,24 +4416,30 @@ export default function LeavePage() {
 
       {/* Modal: ตั้งค่ายอดยกมา */}
       {balanceModalUser && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-              ตั้งค่ายอดวันลา ({balanceModalUser.name})
-            </h3>
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-xl my-auto">
+            <div>
+              <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                ตั้งค่ายอดวันลา ({balanceModalUser.name})
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                แยกรอบประเมิน 6 เดือน เพื่อให้เกณฑ์ 23 วัน (กิจ+ป่วย) คำนวณยอดยกมาได้แม่นยำ
+              </p>
+            </div>
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div>
                 <label className="text-xs text-slate-600 dark:text-slate-300">
-                  ลาป่วยยกมา (วัน)
+                  ลาป่วยยกมา รอบ 1 (ต.ค.–มี.ค.)
                 </label>
                 <input
                   type="number"
                   step="0.5"
-                  value={balanceForm.sickDaysCarried}
+                  min="0"
+                  value={balanceForm.sickDaysCarriedH1}
                   onChange={(e) =>
                     setBalanceForm((p) => ({
                       ...p,
-                      sickDaysCarried: Number(e.target.value),
+                      sickDaysCarriedH1: Number(e.target.value),
                     }))
                   }
                   className="w-full mt-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-slate-900 dark:text-white"
@@ -4025,20 +4447,81 @@ export default function LeavePage() {
               </div>
               <div>
                 <label className="text-xs text-slate-600 dark:text-slate-300">
-                  ลากิจยกมา (วัน)
+                  ลาป่วยยกมา รอบ 2 (เม.ย.–ก.ย.)
                 </label>
                 <input
                   type="number"
                   step="0.5"
-                  value={balanceForm.personalDaysCarried}
+                  min="0"
+                  value={balanceForm.sickDaysCarriedH2}
                   onChange={(e) =>
                     setBalanceForm((p) => ({
                       ...p,
-                      personalDaysCarried: Number(e.target.value),
+                      sickDaysCarriedH2: Number(e.target.value),
                     }))
                   }
                   className="w-full mt-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-slate-900 dark:text-white"
                 />
+              </div>
+              <div>
+                <label className="text-xs text-slate-600 dark:text-slate-300">
+                  ลากิจยกมา รอบ 1 (ต.ค.–มี.ค.)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={balanceForm.personalDaysCarriedH1}
+                  onChange={(e) =>
+                    setBalanceForm((p) => ({
+                      ...p,
+                      personalDaysCarriedH1: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full mt-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-slate-600 dark:text-slate-300">
+                  ลากิจยกมา รอบ 2 (เม.ย.–ก.ย.)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={balanceForm.personalDaysCarriedH2}
+                  onChange={(e) =>
+                    setBalanceForm((p) => ({
+                      ...p,
+                      personalDaysCarriedH2: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full mt-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div className="col-span-2 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/60 px-3 py-1.5 rounded-lg flex flex-wrap gap-3">
+                <span>
+                  รวมป่วยยกมา:{" "}
+                  <strong>
+                    {Math.round(
+                      ((balanceForm.sickDaysCarriedH1 || 0) +
+                        (balanceForm.sickDaysCarriedH2 || 0)) *
+                        10
+                    ) / 10}
+                  </strong>{" "}
+                  วัน
+                </span>
+                <span>
+                  รวมกิจยกมา:{" "}
+                  <strong>
+                    {Math.round(
+                      ((balanceForm.personalDaysCarriedH1 || 0) +
+                        (balanceForm.personalDaysCarriedH2 || 0)) *
+                        10
+                    ) / 10}
+                  </strong>{" "}
+                  วัน
+                </span>
               </div>
               <div>
                 <label className="text-xs text-slate-600 dark:text-slate-300">
@@ -4137,6 +4620,7 @@ export default function LeavePage() {
           onDownloadDocx={handleDownloadDocx}
           onDownloadPdf={handleDownloadPdf}
           downloadingId={downloadingId}
+          halfYearNotice={getLeaveHalfYearNotice(previewLeave)}
         />
       )}
 
