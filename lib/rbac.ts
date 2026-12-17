@@ -219,7 +219,7 @@ export const INITIAL_ROLE_PERMISSIONS: Record<Role, Record<ModuleId, boolean>> =
     meetings: true,
     carbooking: true,
     leave: true,
-    attendance: false, // เฉพาะ Admin หรือผู้ได้รับสิทธิ์ในหน้าจัดการลงเวลา
+    attendance: true, // มุมมองส่วนบุคคล (เฉพาะข้อมูลตนเอง) หรือเต็มรูปแบบหากได้รับสิทธิ์ผู้แก้ไข
     user: true,
     admin: false, // Managers cannot access RBAC Admin Panel
     reports: true,
@@ -238,7 +238,7 @@ export const INITIAL_ROLE_PERMISSIONS: Record<Role, Record<ModuleId, boolean>> =
     meetings: true,
     carbooking: true,
     leave: true,
-    attendance: false, // เฉพาะ Admin หรือผู้ได้รับสิทธิ์ในหน้าจัดการลงเวลา
+    attendance: true, // มุมมองส่วนบุคคล (เฉพาะข้อมูลตนเอง) หรือเต็มรูปแบบหากได้รับสิทธิ์ผู้แก้ไข
     user: true,
     admin: false, // Regular members cannot access Admin
     reports: false, // Regular members cannot view company reports

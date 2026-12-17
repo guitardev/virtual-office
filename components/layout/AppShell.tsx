@@ -554,10 +554,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
+  const toastNode = toastMessage ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed top-5 right-5 z-[9999] flex items-center gap-3 px-5 py-3.5 rounded-2xl bg-slate-900/95 text-white text-sm font-medium shadow-2xl border border-slate-700/60 backdrop-blur-md animate-fade-in"
+    >
+      <span>{toastMessage}</span>
+      <button
+        type="button"
+        onClick={() => setToastMessage(null)}
+        className="text-slate-400 hover:text-white cursor-pointer"
+      >
+        ✕
+      </button>
+    </div>
+  ) : null;
+
   // If not logged in, render Login Page
   if (!currentUser) {
     return (
       <>
+        {toastNode}
         {isLineVerifying && (
           <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/80 backdrop-blur-md text-white p-6 animate-fade-in">
             <div className="w-16 h-16 rounded-3xl bg-[#06C755] flex items-center justify-center text-3xl shadow-xl shadow-[#06C755]/30 mb-4 animate-bounce">
@@ -615,12 +633,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className={`flex h-screen w-screen overflow-hidden transition-colors duration-200 ${isDarkMode ? "dark bg-[#030712] text-slate-100" : "bg-[#F8FAFC] text-slate-800"}`}>
       {/* ─── TOAST NOTIFICATION ─── */}
-      {toastMessage && (
-        <div className="fixed top-5 right-5 z-50 flex items-center gap-3 px-5 py-3.5 rounded-2xl bg-slate-900/95 text-white text-sm font-medium shadow-2xl border border-slate-700/60 backdrop-blur-md animate-fade-in">
-          <span>{toastMessage}</span>
-          <button type="button" onClick={() => setToastMessage(null)} className="text-slate-400 hover:text-white cursor-pointer">✕</button>
-        </div>
-      )}
+      {toastNode}
 
       {/* ─── DESKTOP SIDEBAR ─── */}
       <aside

@@ -231,6 +231,10 @@ export default function AttendancePage() {
     );
   }, [currentUser, currentUserRole, authorizedEditors]);
 
+  const hasFullAttendanceAccess = currentUserRole === "admin" || canEditAttendance;
+  const isPersonalView = !hasFullAttendanceAccess;
+  const [personalUnmapped, setPersonalUnmapped] = useState<boolean>(false);
+
   const fetchAttendanceData = useCallback(
     async (opts?: {
       customDateFrom?: string;
@@ -248,10 +252,16 @@ export default function AttendancePage() {
         const p = opts?.customPage !== undefined ? opts.customPage : page;
         if (df) params.set("dateFrom", df);
         if (dt) params.set("dateTo", dt);
-        if (selectedScannerUid !== "all") params.set("scannerUserId", selectedScannerUid);
+        if (isPersonalView) {
+          params.set("personalOnly", "1");
+          if (currentUser?.id) params.set("viewerMemberId", currentUser.id);
+          if (currentUser?.name) params.set("viewerMemberName", currentUser.name);
+        } else if (selectedScannerUid !== "all") {
+          params.set("scannerUserId", selectedScannerUid);
+        }
         if (selectedIoMode !== "all") params.set("ioMode", selectedIoMode);
         if (debouncedSearchText.trim()) params.set("search", debouncedSearchText.trim());
-        if (opts?.checkHardware) params.set("checkHardware", "1");
+        if (opts?.checkHardware && !isPersonalView) params.set("checkHardware", "1");
         params.set("page", String(p));
         params.set("pageSize", String(pageSize));
 
@@ -259,6 +269,7 @@ export default function AttendancePage() {
         const data = await res.json();
         if (seq !== fetchSeqRef.current) return; // Ignore stale out-of-order response
         if (data.success) {
+          setPersonalUnmapped(Boolean(data.personalUnmapped));
           setLogs(data.logs || []);
           setFilteredTotal(data.filteredTotal || 0);
           setTotalStoredLogs(data.totalStoredLogs || 0);
@@ -347,7 +358,7 @@ export default function AttendancePage() {
         }
       }
     },
-    [dateFrom, dateTo, selectedScannerUid, selectedIoMode, debouncedSearchText, page, pageSize]
+    [dateFrom, dateTo, selectedScannerUid, selectedIoMode, debouncedSearchText, page, pageSize, isPersonalView, currentUser?.id, currentUser?.name]
   );
 
   useEffect(() => {
@@ -1106,28 +1117,47 @@ export default function AttendancePage() {
                     ✓ สิทธิ์จัดการเวลา (เพิ่ม/แก้ไข/ลบได้)
                   </span>
                 ) : (
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 border border-amber-400/40 text-amber-200">
-                    โหมดเรียกดู (เฉพาะผู้ได้รับสิทธิ์จึงแก้ไขได้)
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-500/20 border border-sky-400/40 text-sky-200">
+                    👤 มุมมองส่วนบุคคล (เฉพาะข้อมูลของตนเอง)
                   </span>
                 )}
               </div>
               <h1 className="text-2xl font-bold mt-2">
-                ระบบจัดการข้อมูลลงเวลาปฏิบัติราชการ (Attendance Management)
+                {isPersonalView
+                  ? "เวลาปฏิบัติราชการของฉัน (Personal Attendance)"
+                  : "ระบบจัดการข้อมูลลงเวลาปฏิบัติราชการ (Attendance Management)"}
               </h1>
               <p className="text-sm text-slate-300 mt-1">
-                ซิงก์ข้อมูลสแกนลายนิ้วมือโดยตรงจากเครื่อง{" "}
-                <span className="font-mono text-indigo-300">
-                  HIP CMi681S ({mysqlConfig.scannerIp}:{mysqlConfig.scannerPort})
-                </span>{" "}
-                จัดเก็บลงฐานข้อมูล{" "}
-                <span className="font-mono text-emerald-300">
-                  MariaDB บน Synology NAS ({mysqlConfig.host}:{mysqlConfig.port})
-                </span>{" "}
-                และสำรองข้อมูลขึ้น{" "}
-                <span className="font-mono text-sky-300">Supabase Cloud</span> แบบ Realtime Hybrid
+                {isPersonalView ? (
+                  <>
+                    แสดงเฉพาะประวัติการสแกนลายนิ้วมือเข้า-ออกปฏิบัติราชการของ{" "}
+                    <span className="font-semibold text-white">
+                      {currentUser?.name || "ผู้ใช้งาน"}
+                    </span>
+                    {myMappedScannerUid !== null && (
+                      <span className="ml-2 font-mono text-indigo-300">
+                        (รหัสสแกน #{myMappedScannerUid})
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    ซิงก์ข้อมูลสแกนลายนิ้วมือโดยตรงจากเครื่อง{" "}
+                    <span className="font-mono text-indigo-300">
+                      HIP CMi681S ({mysqlConfig.scannerIp}:{mysqlConfig.scannerPort})
+                    </span>{" "}
+                    จัดเก็บลงฐานข้อมูล{" "}
+                    <span className="font-mono text-emerald-300">
+                      MariaDB บน Synology NAS ({mysqlConfig.host}:{mysqlConfig.port})
+                    </span>{" "}
+                    และสำรองข้อมูลขึ้น{" "}
+                    <span className="font-mono text-sky-300">Supabase Cloud</span> แบบ Realtime Hybrid
+                  </>
+                )}
               </p>
             </div>
 
+            {!isPersonalView && (
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="flex items-center bg-slate-800/90 border border-slate-700 rounded-xl overflow-hidden">
                 <select
@@ -1190,6 +1220,7 @@ export default function AttendancePage() {
                 </button>
               )}
             </div>
+            )}
           </div>
         </div>
 
@@ -1224,10 +1255,40 @@ export default function AttendancePage() {
           </div>
         )}
 
-        {/* การ์ดสถานะ 4 บล็อก */}
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mt-4">
+        {/* การ์ดสถานะ */}
+        <div
+          className={`grid grid-cols-1 gap-4 mt-4 ${
+            isPersonalView ? "md:grid-cols-2" : "md:grid-cols-2 xl:grid-cols-4"
+          }`}
+        >
+          {isPersonalView && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-500 uppercase">
+                  ข้อมูลผู้ใช้งาน (มุมมองส่วนบุคคล)
+                </span>
+                <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                  {myMappedScannerUid !== null ? `รหัสสแกน #${myMappedScannerUid}` : "ยังไม่ผูกรหัสสแกน"}
+                </span>
+              </div>
+              <div className="mt-2">
+                <div className="font-bold text-slate-900 dark:text-white text-base">
+                  {currentUser?.name || "-"}
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">
+                  {currentUser?.position || ""} · {currentUser?.division || ""}
+                </div>
+              </div>
+              <div className="mt-2 text-[11px] text-slate-400">
+                {latestScanTimestamp
+                  ? `อัปเดตข้อมูลสแกนล่าสุดในระบบ: ${latestScanTimestamp} น.`
+                  : "ระบบแสดงเฉพาะประวัติการสแกนของท่านเท่านั้น"}
+              </div>
+            </div>
+          )}
+
           {/* 1. สถานะเครื่องสแกน HIP CMi681S */}
-          {(() => {
+          {!isPersonalView && (() => {
             const serial =
               scannerOverview?.info?.serialNumber ||
               deviceOverview?.serialNumber ||
@@ -1331,6 +1392,7 @@ export default function AttendancePage() {
           })()}
 
           {/* 2. สถานะฐานข้อมูล Synology NAS MySQL & Supabase Cloud */}
+          {!isPersonalView && (
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-500 uppercase">
@@ -1384,6 +1446,7 @@ export default function AttendancePage() {
               </div>
             </div>
           </div>
+          )}
 
           {/* 3. สถิติรายการตามตัวกรอง */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm">
@@ -1451,6 +1514,7 @@ export default function AttendancePage() {
           </div>
 
           {/* 4. การจัดการสิทธิ์และการจับคู่รหัสสแกน */}
+          {!isPersonalView && (
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-500 uppercase">
@@ -1497,6 +1561,7 @@ export default function AttendancePage() {
               )}
             </div>
           </div>
+          )}
         </div>
 
         {/* แจ้งเตือนคำแนะนำการตั้งค่า MySQL บน Synology NAS เฉพาะ Admin เมื่อเชื่อมต่อ LAN ไม่สำเร็จ */}
@@ -1530,6 +1595,7 @@ export default function AttendancePage() {
           )}
 
         {/* สลับมุมมอง: รายการสแกนทั้งหมด / รายงานประจำวัน (ID 2-42) */}
+        {!isPersonalView && (
         <div className="mt-4 flex flex-wrap items-center gap-2 print:hidden">
           <button
             type="button"
@@ -1554,8 +1620,9 @@ export default function AttendancePage() {
             📊 รายงานประจำวัน (ID 2–42)
           </button>
         </div>
+        )}
 
-        {activeView === "daily" ? (
+        {!isPersonalView && activeView === "daily" ? (
           <DailyAttendanceReport
             mappings={mappings}
             availableDates={availableDates}
@@ -1705,6 +1772,7 @@ export default function AttendancePage() {
               />
             </div>
 
+            {!isPersonalView ? (
             <div>
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">
                 บุคลากร / รหัสเครื่องสแกน (ทั้งหมด 1-64)
@@ -1727,6 +1795,16 @@ export default function AttendancePage() {
                   ))}
               </select>
             </div>
+            ) : (
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                บุคลากร (มุมมองส่วนบุคคล)
+              </label>
+              <div className="w-full px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-xs font-semibold text-indigo-700 dark:text-indigo-300 truncate">
+                👤 {currentUser?.name || "-"} {myMappedScannerUid !== null ? `(#${myMappedScannerUid})` : ""}
+              </div>
+            </div>
+            )}
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-500 mb-1">
@@ -1791,9 +1869,9 @@ export default function AttendancePage() {
           </div>
 
           {/* ปุ่มตัวกรองของฉัน & เลือกวันที่ด่วน */}
-          {(myMappedScannerUid !== null || availableDates.length > 0) && (
+          {((!isPersonalView && myMappedScannerUid !== null) || availableDates.length > 0) && (
             <div className="flex items-center gap-1.5 flex-wrap pt-1">
-              {myMappedScannerUid !== null && (
+              {!isPersonalView && myMappedScannerUid !== null && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1912,9 +1990,24 @@ export default function AttendancePage() {
                 ) : logs.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="py-12 text-center text-slate-400">
-                      ไม่พบข้อมูลการลงเวลาตามตัวกรองที่เลือก — กดปุ่ม{" "}
-                      <strong>&ldquo;ซิงก์ข้อมูลจาก {mysqlConfig.scannerIp}&rdquo;</strong>{" "}
-                      ด้านบนเพื่อดึงข้อมูลจากเครื่องสแกน
+                      {isPersonalView && personalUnmapped ? (
+                        <div className="space-y-1">
+                          <div className="font-semibold text-amber-600 dark:text-amber-400">
+                            ⚠️ บัญชีของคุณยังไม่ได้เชื่อมโยงกับรหัสสแกนลายนิ้วมือ
+                          </div>
+                          <div className="text-xs text-slate-500">
+                            กรุณาติดต่อผู้ดูแลระบบ (Admin) หรือเจ้าหน้าที่ผู้รับผิดชอบ เพื่อจับคู่รหัสเครื่องสแกนนิ้วมือเข้ากับบัญชีของคุณ
+                          </div>
+                        </div>
+                      ) : isPersonalView ? (
+                        <span>ไม่พบข้อมูลการลงเวลาของคุณตามช่วงวันที่หรือตัวกรองที่เลือก</span>
+                      ) : (
+                        <>
+                          ไม่พบข้อมูลการลงเวลาตามตัวกรองที่เลือก — กดปุ่ม{" "}
+                          <strong>&ldquo;ซิงก์ข้อมูลจาก {mysqlConfig.scannerIp}&rdquo;</strong>{" "}
+                          ด้านบนเพื่อดึงข้อมูลจากเครื่องสแกน
+                        </>
+                      )}
                     </td>
                   </tr>
                 ) : (

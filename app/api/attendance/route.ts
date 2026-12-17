@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getSessionFromRequest } from "@/lib/server-session";
 import { HipCmi681sClient } from "@/lib/hip-cmi681s";
 import {
   loadAttendanceStore,
@@ -179,11 +180,14 @@ export async function GET(req: NextRequest) {
 
     const dateFrom = searchParams.get("dateFrom") || "";
     const dateTo = searchParams.get("dateTo") || "";
-    const scannerUserId = searchParams.get("scannerUserId") || "";
+    let scannerUserId = searchParams.get("scannerUserId") || "";
     const ioMode = searchParams.get("ioMode") || "";
     const search = (searchParams.get("search") || "").trim().toLowerCase();
     const checkHardware = searchParams.get("checkHardware") === "1";
     const forceSource = searchParams.get("source") || "";
+    const personalOnlyParam = searchParams.get("personalOnly") === "1";
+    const viewerMemberIdParam = searchParams.get("viewerMemberId") || "";
+    const viewerMemberNameParam = searchParams.get("viewerMemberName") || "";
     const page = Math.max(1, Number(searchParams.get("page") || 1));
     const pageSize = Math.min(
       1000,
@@ -272,6 +276,41 @@ export async function GET(req: NextRequest) {
     let scannerUidStats: Record<number, ScannerUidStat> = {};
     let authorizedEditors = await resolveEffectiveEditors(store);
     let dataSource: "local" | "supabase" = "local";
+
+    const session = getSessionFromRequest(req);
+    const isFullAccess = session
+      ? session.role === "admin" ||
+        authorizedEditors.some(
+          (ed) =>
+            ed.memberId === session.userId ||
+            ed.memberName.trim() === session.name.trim()
+        )
+      : !personalOnlyParam;
+
+    let personalScannerUid: number | null = null;
+    let personalUnmapped = false;
+
+    if (!isFullAccess) {
+      const viewerId = session?.userId || viewerMemberIdParam;
+      const viewerName = session?.name || viewerMemberNameParam;
+      if (supabaseStatus.ready) {
+        const supaMappings = await fetchMappingsFromSupabase();
+        if (supaMappings) {
+          mappings = { ...buildDefaultMappings(), ...mappings, ...supaMappings };
+        }
+      }
+      const matched = Object.values(mappings).find(
+        (m) =>
+          (viewerId && (m.userId === viewerId || m.memberId === viewerId)) ||
+          (viewerName && m.memberName && m.memberName.trim() === viewerName.trim())
+      );
+      if (matched) {
+        personalScannerUid = matched.scannerUserId;
+        scannerUserId = String(matched.scannerUserId);
+      } else {
+        personalUnmapped = true;
+      }
+    }
     let summaryStats: AttendanceSummaryStats = {
       checkInOnTime: 0,
       checkOut: 0,
@@ -289,7 +328,9 @@ export async function GET(req: NextRequest) {
       supabaseStatus.ready && supabaseStatus.count > activeLocalLogs.length;
 
     // ใช้ Local Store เมื่อมีข้อมูลครบถ้วนและไม่ได้บังคับอ่านจาก Supabase; มิฉะนั้น Fallback ไป Supabase Cloud (เช่น บน Vercel หรือ Local แคชไม่ครบ)
-    if (
+    if (personalUnmapped) {
+      dataSource = supabaseStatus.ready ? "supabase" : "local";
+    } else if (
       activeLocalLogs.length > 0 &&
       forceSource !== "supabase" &&
       !localIncomplete
@@ -498,8 +539,18 @@ export async function GET(req: NextRequest) {
       })
     );
 
+    const responseMappings =
+      !isFullAccess
+        ? personalScannerUid !== null && enrichedMappings[personalScannerUid]
+          ? { [personalScannerUid]: enrichedMappings[personalScannerUid] }
+          : {}
+        : enrichedMappings;
+
     return NextResponse.json({
       success: true,
+      personalView: !isFullAccess,
+      personalScannerUid,
+      personalUnmapped,
       dataSource,
       isCloudServer,
       canSyncFromScanner,
@@ -522,9 +573,9 @@ export async function GET(req: NextRequest) {
       availableDates,
       availableMonths,
       remoteSyncRequest,
-      mappings: enrichedMappings,
-      systemUsers,
-      scannerUidStats,
+      mappings: responseMappings,
+      systemUsers: !isFullAccess ? [] : systemUsers,
+      scannerUidStats: !isFullAccess ? {} : scannerUidStats,
       authorizedEditors,
       summaryStats,
       logs: logsResult,
