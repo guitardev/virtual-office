@@ -537,6 +537,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   // If session is hydrating on client mount
+  React.useEffect(() => {
+    if (isHydrated && !currentUser && pathname && pathname !== "/") {
+      router.replace("/");
+    }
+  }, [isHydrated, currentUser, pathname, router]);
+
   if (!isHydrated) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-slate-900 text-white">

@@ -1,6 +1,8 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useMemo } from "react";
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from "react";
+
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (matches server SESSION_TTL_SECONDS)
 import {
   Role,
   ModuleId,
@@ -264,6 +266,9 @@ function AppProviderInner({ children }: { children: React.ReactNode }) {
   const [showLogoutModal, setShowLogoutModal] = useState(false);
   const [showUserDropdown, setShowUserDropdown] = useState(false);
   const [loginTime, setLoginTime] = useState<string>("09:00 น.");
+  const sessionExpiresAtRef = useRef<number | null>(null);
+  const hasServerSessionRef = useRef<boolean>(false);
+  const isExpiringSessionRef = useRef<boolean>(false);
 
   const {
     sidebarOpen,
@@ -421,7 +426,20 @@ function AppProviderInner({ children }: { children: React.ReactNode }) {
         localStorage.getItem("omnioffice_auth_session");
       if (savedSession) {
         const parsed = JSON.parse(savedSession);
-        if (parsed?.user) {
+        const isExpired =
+          typeof parsed?.expiresAt === "number" && parsed.expiresAt <= Date.now();
+        if (isExpired) {
+          localStorage.removeItem("smartmso_auth_session");
+          localStorage.removeItem("omnioffice_auth_session");
+          clearUserNasSid();
+          fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+          showToast("⚠️ เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง");
+        } else if (parsed?.user) {
+          sessionExpiresAtRef.current =
+            typeof parsed.expiresAt === "number"
+              ? parsed.expiresAt
+              : Date.now() + SESSION_TTL_MS;
+          hasServerSessionRef.current = Boolean(parsed.hasServerSession);
           setCurrentUser(parsed.user);
           setCurrentUserRole(parsed.user.role);
           if (parsed.loginTime) setLoginTime(parsed.loginTime);
@@ -968,6 +986,31 @@ function AppProviderInner({ children }: { children: React.ReactNode }) {
     setBrowserNotifPermission(getBrowserNotificationPermission());
   }, []);
 
+  const forceExpireSession = useCallback(
+    (reason?: string) => {
+      if (isExpiringSessionRef.current) return;
+      isExpiringSessionRef.current = true;
+      sessionExpiresAtRef.current = null;
+      hasServerSessionRef.current = false;
+
+      if (typeof window !== "undefined") {
+        try {
+          localStorage.removeItem("smartmso_auth_session");
+          localStorage.removeItem("omnioffice_auth_session");
+          sessionStorage.removeItem("smartmso_session_expires_at");
+        } catch {}
+      }
+      clearUserNasSid();
+      fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+      signOutUser().catch(console.error);
+      setShowLogoutModal(false);
+      setShowUserDropdown(false);
+      setCurrentUser(null);
+      showToast(reason || "⚠️ เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง");
+    },
+    [showToast]
+  );
+
   // Active session lifecycle and remote revocation listener
   useEffect(() => {
     if (!currentUser) return;
@@ -975,19 +1018,116 @@ function AppProviderInner({ children }: { children: React.ReactNode }) {
     initCurrentSession(currentUser.id, loginTime).catch(console.error);
 
     const cleanup = listenSessionRevocation(() => {
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.removeItem("smartmso_auth_session");
-          localStorage.removeItem("omnioffice_auth_session");
-        } catch (e) {}
-      }
-      signOutUser().catch(console.error);
-      setCurrentUser(null);
-      showToast("🔒 เซสชันนี้ถูกยกเลิกการเชื่อมต่อจากอุปกรณ์อื่นแล้ว ระบบได้ออกจากระบบเพื่อความปลอดภัย");
+      forceExpireSession(
+        "🔒 เซสชันนี้ถูกยกเลิกการเชื่อมต่อจากอุปกรณ์อื่นแล้ว ระบบได้ออกจากระบบเพื่อความปลอดภัย"
+      );
     });
 
     return () => cleanup();
-  }, [currentUser?.id, loginTime]);
+  }, [currentUser?.id, loginTime, forceExpireSession]);
+
+  // Enforce session expiration: verify server cookie, client TTL, tab focus/visibility, cross-tab logout & 401 API responses
+  useEffect(() => {
+    if (!currentUser || typeof window === "undefined") return;
+
+    if (!sessionExpiresAtRef.current) {
+      const storedExp = Number(sessionStorage.getItem("smartmso_session_expires_at") || 0);
+      sessionExpiresAtRef.current =
+        storedExp > Date.now() ? storedExp : Date.now() + SESSION_TTL_MS;
+    }
+
+    const originalFetch = window.fetch.bind(window);
+
+    const verifySessionStatus = async () => {
+      if (sessionExpiresAtRef.current && Date.now() >= sessionExpiresAtRef.current) {
+        forceExpireSession("⚠️ เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง");
+        return;
+      }
+
+      try {
+        const res = await originalFetch("/api/auth/session", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.authenticated) {
+          hasServerSessionRef.current = true;
+          if (typeof data.expiresAt === "number") {
+            sessionExpiresAtRef.current = data.expiresAt;
+            try {
+              const raw = localStorage.getItem("smartmso_auth_session");
+              if (raw) {
+                const parsed = JSON.parse(raw);
+                localStorage.setItem(
+                  "smartmso_auth_session",
+                  JSON.stringify({
+                    ...parsed,
+                    expiresAt: data.expiresAt,
+                    hasServerSession: true,
+                  })
+                );
+              }
+            } catch {}
+          }
+        } else if (hasServerSessionRef.current) {
+          forceExpireSession("⚠️ เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง");
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    verifySessionStatus();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        verifySessionStatus();
+      }
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === "smartmso_auth_session" && e.oldValue && !e.newValue) {
+        forceExpireSession("ℹ️ บัญชีถูกออกจากระบบจากหน้าต่างอื่น กรุณาเข้าสู่ระบบใหม่");
+      }
+    };
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("storage", handleStorage);
+    const intervalId = window.setInterval(verifySessionStatus, 60_000);
+
+    // Intercept 401 Unauthorized from internal protected API routes
+    window.fetch = async (...args) => {
+      const response = await originalFetch(...args);
+      if (response.status === 401) {
+        const reqUrl =
+          typeof args[0] === "string"
+            ? args[0]
+            : args[0] instanceof Request
+            ? args[0].url
+            : "";
+        let pathname = "";
+        try {
+          pathname = reqUrl.startsWith("http")
+            ? new URL(reqUrl).pathname
+            : reqUrl.split("?")[0];
+        } catch {}
+        const isExcludedRoute =
+          pathname.startsWith("/api/auth/") ||
+          pathname.startsWith("/api/nas/");
+        if (pathname.startsWith("/api/") && !isExcludedRoute) {
+          forceExpireSession("⚠️ เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง");
+        }
+      }
+      return response;
+    };
+
+    return () => {
+      window.fetch = originalFetch;
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("storage", handleStorage);
+      window.clearInterval(intervalId);
+    };
+  }, [currentUser, forceExpireSession]);
 
   // ซิงก์รายชื่อผู้ได้รับมอบสิทธิ์จัดการข้อมูลลงเวลา (Attendance Editors) จาก Server/Supabase ให้ใช้ได้จากทุกเครื่อง
   useEffect(() => {
@@ -1091,6 +1231,15 @@ function AppProviderInner({ children }: { children: React.ReactNode }) {
 
   // ─── AUTH ACTIONS ───
   const handleLogin = (member: Member, rememberMe: boolean = true) => {
+    isExpiringSessionRef.current = false;
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    sessionExpiresAtRef.current = expiresAt;
+    if (typeof window !== "undefined") {
+      try {
+        sessionStorage.setItem("smartmso_session_expires_at", String(expiresAt));
+      } catch {}
+    }
+
     setCurrentUser(member);
     setCurrentUserRole(member.role);
     const timeStr =
@@ -1111,6 +1260,7 @@ function AppProviderInner({ children }: { children: React.ReactNode }) {
             user: member,
             loginTime: timeStr,
             token: `token_${Date.now()}`,
+            expiresAt,
             rememberMe: true,
           })
         );

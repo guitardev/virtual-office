@@ -22,6 +22,7 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({
     success: true,
     authenticated: Boolean(session),
+    expiresAt: session ? session.exp * 1000 : null,
     sessionUser: session
       ? {
           userId: session.userId,
